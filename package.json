@@ -15,5 +15,6 @@
     "dns-packet": "^5.6.1",
     "dns-self-resolver": "git+https://github.com/yoshigoto/dns-self-resolver.git#v1.9.0",
     "express": "^5.3.0"
-  }
+  },
+  "version": "1.2.0"
 }
