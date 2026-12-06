@@ -3,6 +3,18 @@
 # PROVIDE: dnssec_validator
 # REQUIRE: NETWORKING
 # KEYWORD: shutdown
+#
+# Add the following lines to /etc/rc.conf to enable dnssec_validator:
+#
+# dnssec_validator_enable="YES"
+# dnssec_validator_env="PORT=3002"
+#
+# dnssec_validator_env:     Environment variables (PORT, DNSSEC_VALIDATOR_TRUST_PROXY)
+# dnssec_validator_chdir:   Application directory (default: /usr/local/www/dnssec-validator)
+# dnssec_validator_node:    Path to node (default: /usr/local/bin/node)
+# dnssec_validator_script:  Script to run (default: dnssec-validator.js)
+# dnssec_validator_log:     Log file (default: /var/log/dnssec_validator.log)
+# dnssec_validator_pidfile: PID file (default: /var/run/dnssec_validator.pid)
 
 . /etc/rc.subr
 

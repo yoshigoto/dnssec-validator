@@ -55,7 +55,7 @@ npm start
 
 <http://localhost:3002/>
 
-サーバーは `127.0.0.1:3002` で待ち受けます。リバースプロキシを使う場合は、同じホストの loopback に転送します。たとえば nginx では次のように設定できます。
+サーバーは `127.0.0.1:3002` で待ち受けます。ポート番号は環境変数 `PORT` で変更できます (例: `PORT=3012 npm start`)。リバースプロキシを使う場合は、同じホストの loopback に転送します。たとえば nginx では次のように設定できます。
 
 ```nginx
 location / {
@@ -65,6 +65,33 @@ location / {
 ```
 
 この設定では Node.js のポートは外部に公開されませんが、同じホスト上のプロセスからは接続できます。アプリは既定で loopback のプロキシを信頼し、`X-Forwarded-For` から取得したクライアント IP アドレスをレート制限に使います。プロキシが別のアドレスにある場合は、環境変数 `DNSSEC_VALIDATOR_TRUST_PROXY` に Express の `trust proxy` 形式（例: `loopback, 10.0.0.5`）で指定してください。信頼できない送信元を指定すると、IP アドレスを偽装されるおそれがあります。
+
+### FreeBSD (rc.d)
+
+FreeBSD 向けの rc.d スクリプトを `FreeBSD/rc.d/dnssec_validator` に用意しています。アプリケーションを `/usr/local/www/dnssec-validator` に配置し、スクリプトを `/usr/local/etc/rc.d/` にコピーして有効にします。
+
+```sh
+cp FreeBSD/rc.d/dnssec_validator /usr/local/etc/rc.d/
+chmod 555 /usr/local/etc/rc.d/dnssec_validator
+sysrc dnssec_validator_enable=YES
+service dnssec_validator start
+```
+
+ポート番号などの環境変数は、`/etc/rc.conf` の `dnssec_validator_env` に空白区切りで指定します。rc.subr が、指定した環境変数を設定してから起動します。
+
+```sh
+sysrc dnssec_validator_env="PORT=3002"
+service dnssec_validator restart
+```
+
+| rc.conf の変数 | 既定値 | 内容 |
+| --- | --- | --- |
+| `dnssec_validator_env` | (なし) | 起動時に設定する環境変数 (`PORT`, `DNSSEC_VALIDATOR_TRUST_PROXY`) |
+| `dnssec_validator_chdir` | `/usr/local/www/dnssec-validator` | アプリケーションのディレクトリ |
+| `dnssec_validator_node` | `/usr/local/bin/node` | Node.js の実行ファイル |
+| `dnssec_validator_script` | `dnssec-validator.js` | 起動するスクリプト |
+| `dnssec_validator_log` | `/var/log/dnssec_validator.log` | ログファイル |
+| `dnssec_validator_pidfile` | `/var/run/dnssec_validator.pid` | PID ファイル |
 
 ### テスト
 

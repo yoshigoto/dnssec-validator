@@ -2219,7 +2219,17 @@ app.use((error, req, res, next) => {
     res.status(500).json({ error: 'サーバー内部でエラーが発生しました' });
 });
 
-const PORT = 3002;
+// 環境変数 PORT で待ち受けるポート番号を変更できる。不正な値は既定値に戻さず起動を止める。
+function parsePort(value, defaultPort) {
+    if (value === undefined || value === '') return defaultPort;
+    const port = Number(value);
+    if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid PORT: ${value}`);
+    }
+    return port;
+}
+
+const DEFAULT_PORT = 3002;
 
 function isMainModule() {
     const entryPoint = process.argv[1];
@@ -2233,6 +2243,7 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
+    const PORT = parsePort(process.env.PORT, DEFAULT_PORT);
     const server = app.listen(PORT, '127.0.0.1', () => {
         console.log(`Webサーバーが起動しました: http://localhost:${PORT}`);
     });
@@ -2243,6 +2254,7 @@ if (isMainModule()) {
 }
 
 export {
+    parsePort,
     app,
     validateDomainName,
     normalizeDomainName,
