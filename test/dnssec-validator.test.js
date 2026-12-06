@@ -2749,3 +2749,13 @@ test('CNAME RRset が複数レコードの場合は成功にしない', () => {
     assert.equal(isValidationSuccessful(diagram), false);
     assert.equal(classifyValidationResult(diagram).statusLabel, '判定不能（CNAME RRsetが不正）');
 });
+
+test('PORT 環境変数の値を検証し、未指定なら既定のポート番号を使う', async () => {
+    const { parsePort } = await import('../dnssec-validator.js');
+    assert.equal(parsePort(undefined, 3002), 3002);
+    assert.equal(parsePort('', 3002), 3002);
+    assert.equal(parsePort('8080', 3002), 8080);
+    for (const value of ['0', '65536', 'abc', '80.5', ' 80', '-1']) {
+        assert.throws(() => parsePort(value, 3002), /Invalid PORT/);
+    }
+});
