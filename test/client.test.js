@@ -243,6 +243,26 @@ test('JSONエラー・HTTP 429の詳細を表示する', async t => {
     assert.match(ui.element('validation-error-details').textContent, /リクエスト制限.*\n60秒後/);
 });
 
+for (const [status, japanese, english] of [
+    [429, /リクエストが多すぎます/, /Too many requests/],
+    [503, /サーバーが混み合っています/, /server is busy/]
+]) {
+    for (const [language, expected] of [['ja', japanese], ['en', english]]) {
+        test(`${language}: 非JSON HTTP ${status}は制限内容を表示する`, async t => {
+            const ui = createUi(t, {
+                search: `?lang=${language}`,
+                respond: () => new Response('<html>proxy error</html>', {
+                    status, headers: { 'Content-Type': 'text/html' }
+                })
+            });
+            await ui.submit();
+            assert.equal(ui.element('statusBox').classList.contains('status-indeterminate'), true);
+            assert.match(ui.element('validation-error-details').textContent, expected);
+            assert.doesNotMatch(ui.element('validation-error-details').textContent, /proxy error/);
+        });
+    }
+}
+
 for (const [kind, respond, expected] of [
     ['非JSON応答', () => new Response('<html>Gateway timeout</html>', {
         status: 504, headers: { 'Content-Type': 'text/html' }
