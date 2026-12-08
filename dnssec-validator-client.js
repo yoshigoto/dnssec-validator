@@ -406,6 +406,12 @@ async function validate(event) {
         const response = await fetch('./api/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domain, recordType: recordTypeInput.value }) });
         const contentType = response.headers.get('content-type') || '';
         if (!contentType.includes('application/json')) {
+            if (response.status === 429 || response.status === 503) {
+                const message = response.status === 429
+                    ? (isEnglish ? 'Too many requests. Please wait and try again.' : 'リクエストが多すぎます。しばらく待ってから再度お試しください。')
+                    : (isEnglish ? 'The server is busy. Please wait and try again.' : 'サーバーが混み合っています。しばらく待ってから再度お試しください。');
+                throw new Error(message);
+            }
             const bodyText = await response.text();
             throw new Error(isEnglish
                 ? `Unexpected response from server (HTTP ${response.status}). The proxy or gateway may have timed out.`
