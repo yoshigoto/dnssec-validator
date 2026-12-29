@@ -197,16 +197,31 @@ test('MTL-ML-DSA-44 verifies a two-level path to a later rung and rejects altere
 });
 
 test('getResourceRecord shares signed MTL ladders across RRSIGs in the same DNS response', async () => {
-    const fullSignature = Buffer.alloc(2700, 1);
+    const first = makeRrsig('a.example.test', '192.0.2.10');
+    const second = makeRrsig('b.example.test', '192.0.2.11');
+    const firstLeaf = leafHash(first.message, 0);
+    const secondLeaf = leafHash(second.message, 1);
+    const root = Buffer.from(cshake128(Buffer.concat([
+        sid, uint64(0), uint64(1), firstLeaf, secondLeaf
+    ]), { dkLen: 16, personalization: Buffer.from('MTLINT') }));
+    const ladder = makeLadder([{ left: 0, right: 1, hash: root }]);
+    const fullSignature = makeRrsigSignature(first.message, 0, 0, 1, [secondLeaf], ladder);
     const otherSignature = Buffer.alloc(2700, 2);
-    const denialSignature = Buffer.alloc(2700, 3);
-    const result = await getResourceRecord('www.example.test', '192.0.2.53', 'A', {
+    const denialSignature = fullSignature;
+    const targetRrsig = {
+        name: second.record.name,
+        type: 'RRSIG',
+        data: { ...second.data, signature: makeRrsigSignature(second.message, 1, 0, 1, [firstLeaf]) }
+    };
+    const result = await getResourceRecord(second.record.name, '192.0.2.53', 'A', {
         queryDirectlyUDP: async () => ({
             rcode: 'NOERROR',
             answers: [
-                { name: 'www.example.test', type: 'A', data: '192.0.2.10' },
-                { name: 'www.example.test', type: 'RRSIG', data: { typeCovered: 'A', algorithm: 19, signature: fullSignature } },
-                { name: 'www.example.test', type: 'RRSIG', data: { typeCovered: 'MX', algorithm: 19, signature: otherSignature } }
+                first.record,
+                { name: first.record.name, type: 'RRSIG', data: { ...first.data, signature: fullSignature } },
+                { name: 'a.example.test', type: 'RRSIG', data: { typeCovered: 'MX', algorithm: 19, signature: otherSignature } },
+                second.record,
+                targetRrsig
             ],
             authorities: [
                 { name: 'example.test', type: 'NSEC', data: { nextDomain: 'z.example.test', rrtypes: [] } },
@@ -218,7 +233,11 @@ test('getResourceRecord shares signed MTL ladders across RRSIGs in the same DNS 
     assert.deepEqual(result.rrsigRecords[0].mtlSignatureCandidates, [
         fullSignature, otherSignature, denialSignature
     ]);
+    assert.deepEqual(result.resourceRecords, [second.record]);
     assert.deepEqual(result.denialRrsigRecords[0].mtlSignatureCandidates, [
         fullSignature, otherSignature, denialSignature
     ]);
+    assert.equal(verifyRecordRrsig(
+        result.resourceRecords, result.rrsigRecords[0], dnskey, second.record.name
+    ).verified, true);
 });

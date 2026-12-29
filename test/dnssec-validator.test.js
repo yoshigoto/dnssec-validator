@@ -6,6 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 
+import { cshake128 } from '@noble/hashes/sha3-addons.js';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import dnsPacket from 'dns-packet';
 import { createQueryBudget, isPublicDnsServerAddress, queryDirectlyUDP, ROOT_SERVER_BOOTSTRAP_IP } from 'dns-self-resolver';
@@ -120,6 +121,11 @@ function makeSigningKey(algorithm, flags = 256) {
         const pair = ml_dsa44.keygen(new Uint8Array(ml_dsa44.lengths.seed));
         key = Buffer.from(pair.publicKey);
         sign = message => Buffer.from(ml_dsa44.sign(message, pair.secretKey));
+    } else if (algorithm === 19) {
+        const pair = ml_dsa44.keygen(new Uint8Array(ml_dsa44.lengths.seed));
+        key = Buffer.from(pair.publicKey);
+        sign = message => Buffer.from(ml_dsa44.sign(message, pair.secretKey));
+        return { data: { flags, protocol: 3, algorithm, key }, sign, secretKey: pair.secretKey };
     } else {
         throw new Error(`Unsupported test algorithm: ${algorithm}`);
     }
@@ -178,6 +184,39 @@ function encodeTestRdata(type, data) {
     throw new Error(`Unsupported test RR type: ${type}`);
 }
 
+function makeMtlSignedLadder(signingKey, sid, rungs) {
+    const signedLadder = Buffer.alloc(36 + rungs.length * 32);
+    sid.copy(signedLadder, 2);
+    signedLadder.writeUInt16BE(rungs.length, 34);
+    rungs.forEach((rung, index) => {
+        const offset = 36 + index * 32;
+        signedLadder.writeBigUInt64BE(BigInt(rung.left), offset);
+        signedLadder.writeBigUInt64BE(BigInt(rung.right), offset + 8);
+        rung.hash.copy(signedLadder, offset + 16);
+    });
+    const signature = Buffer.from(ml_dsa44.sign(signedLadder, signingKey.secretKey));
+    const signatureLength = Buffer.alloc(4);
+    signatureLength.writeUInt32BE(signature.length);
+    return Buffer.concat([signedLadder, signatureLength, signature]);
+}
+
+function makeMtlRrsigSignature(message, signingKey) {
+    const sid = crypto.randomBytes(32);
+    const randomizer = crypto.randomBytes(16);
+    const condensed = Buffer.alloc(76);
+    sid.copy(condensed, 2);
+    randomizer.copy(condensed, 34);
+    const leafHash = Buffer.from(cshake128(Buffer.concat([
+        sid, randomizer, condensed.subarray(50, 58), Buffer.from([0]), message
+    ]), { dkLen: 16, personalization: Buffer.from('MTLLEAF') }));
+    const signedLadder = makeMtlSignedLadder(signingKey, sid, [{
+        left: 0,
+        right: 0,
+        hash: leafHash
+    }]);
+    return Buffer.concat([condensed, signedLadder]);
+}
+
 function makeSignedRrsig(owner, signerName, type, records, signingKey, overrides = {}) {
     const typeCode = { A: 1, NS: 2, CNAME: 5, MX: 15, TXT: 16, AAAA: 28, SRV: 33, DNAME: 39, DS: 43, NSEC: 47, DNSKEY: 48, NSEC3: 50, CAA: 257 }[type];
     const fullKeyRdata = buildDnskeyFullRdata(signingKey.data);
@@ -212,7 +251,10 @@ function makeSignedRrsig(owner, signerName, type, records, signingKey, overrides
         return Buffer.concat([ownerName, rrHeader, rdata]);
     });
     const signedData = Buffer.concat([signatureHeader, encodeTestDnsName(data.signersName), ...rrsetWire]);
-    return { name: owner, type: 'RRSIG', data: { ...data, signature: signingKey.sign(signedData) } };
+    const signature = data.algorithm === 19
+        ? makeMtlRrsigSignature(signedData, signingKey)
+        : signingKey.sign(signedData);
+    return { name: owner, type: 'RRSIG', data: { ...data, signature } };
 }
 
 const recordTypeFixtures = [
@@ -1178,9 +1220,9 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
     const parentZone = 'example.test';
     const parentIp = '192.0.2.1';
     const childIp = '192.0.2.2';
-    const parentKey = makeSigningKey(15, 257);
-    const childKsk = makeSigningKey(15, 257);
-    const childZsk = makeSigningKey(15, 256);
+    const parentKey = makeSigningKey(19, 257);
+    const childKsk = makeSigningKey(19, 257);
+    const childZsk = makeSigningKey(19, 256);
     const parentDnskey = { name: parentZone, type: 'DNSKEY', data: parentKey.data };
     const childDnskeys = [
         { name: domain, type: 'DNSKEY', data: childKsk.data },
@@ -1274,7 +1316,7 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
 test('referral循環でもAPIは委任点のDS不在証明を検証し、Opt-Out終端不整合を検知する', async () => {
     const domain = 'unsigned.child.example.test';
     const parentZone = 'child.example.test';
-    const parentKey = makeSigningKey(15, 257);
+    const parentKey = makeSigningKey(19, 257);
     const parentDnskey = { name: parentZone, type: 'DNSKEY', data: parentKey.data };
     const salt = Buffer.alloc(0);
     const targetHash = nsec3Hash(domain, salt, 1);
