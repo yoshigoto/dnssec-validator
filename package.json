@@ -1,14 +1,14 @@
 {
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
     "start": "node dnssec-validator.js",
     "test": "node --test"
   },
   "devDependencies": {
-    "jsdom": "^26.1.0"
+    "jsdom": "^31.3.0"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",
