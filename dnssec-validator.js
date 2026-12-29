@@ -961,8 +961,10 @@ function verifyMTLMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer
         if (condensed.siblingCount !== expectedPathLength) {
             throw new Error('MTL authentication path length does not match the target rung');
         }
-        const signatureCandidates = [signatureBuffer, ...candidates.filter(Buffer.isBuffer)];
-        let matchingLadder;
+        const hasSignedLadder = signatureBuffer.length > condensed.end;
+        const signatureCandidates = hasSignedLadder
+            ? [signatureBuffer]
+            : candidates.filter(Buffer.isBuffer).slice(0, MAX_MTL_LADDER_CANDIDATES);
         let candidateFailure = '';
         for (const candidate of signatureCandidates) {
             try {
@@ -974,27 +976,17 @@ function verifyMTLMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer
                     rung.left === candidateCondensed.rungLeft && rung.right === candidateCondensed.rungRight)) {
                     throw new Error('MTL full signature does not contain its target rung');
                 }
-                if (ladder.rungs.some(rung => rung.left === condensed.rungLeft && rung.right === condensed.rungRight)) {
-                    matchingLadder = ladder;
-                    break;
+                if (!ladder.rungs.some(rung => rung.left === condensed.rungLeft && rung.right === condensed.rungRight)) continue;
+                verifyMtlAuthenticationPath(condensed, messageBuffer, ladder);
+                if (!ml_dsa44.verify(ladder.underlyingSignature, ladder.signedData, publicKeyBuffer)) {
+                    throw new Error('MTL-ML-DSA-44 signed ladder signature verification failed');
                 }
+                return { verified: true, reason: '' };
             } catch (error) {
-                candidateFailure ||= error.message;
+                candidateFailure = error.message;
             }
         }
-        if (!matchingLadder) {
-            throw new Error(candidateFailure || 'No matching signed MTL ladder was found');
-        }
-        verifyMtlAuthenticationPath(condensed, messageBuffer, matchingLadder);
-        const verified = ml_dsa44.verify(
-            matchingLadder.underlyingSignature,
-            matchingLadder.signedData,
-            publicKeyBuffer
-        );
-        return {
-            verified,
-            reason: verified ? '' : 'MTL-ML-DSA-44 signed ladder signature verification failed'
-        };
+        throw new Error(candidateFailure || 'No matching signed MTL ladder was found');
     } catch (error) {
         return { verified: false, reason: `MTL-ML-DSA-44署名検証に失敗しました: ${error.message}` };
     }

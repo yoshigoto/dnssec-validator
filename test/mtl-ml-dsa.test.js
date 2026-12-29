@@ -138,17 +138,27 @@ test('MTL-ML-DSA-44 verifies a condensed signature using a deduplicated ladder i
     const ladder = makeLadder(0, 1, root);
     const fullSignature = makeRrsigSignature(first.message, 0, 0, 1, [secondLeaf], ladder);
     const condensedSignature = makeRrsigSignature(second.message, 1, 0, 1, [firstLeaf]);
+    const invalidRootLadder = makeLadder(0, 1, Buffer.alloc(16, 0xff));
+    const invalidRootFullSignature = makeRrsigSignature(first.message, 0, 0, 1, [secondLeaf], invalidRootLadder);
+    const invalidSignatureLadder = Buffer.from(ladder);
+    invalidSignatureLadder[invalidSignatureLadder.length - 1] ^= 1;
+    const invalidSignatureFullSignature = makeRrsigSignature(first.message, 0, 0, 1, [secondLeaf], invalidSignatureLadder);
     const rrsig = {
         name: second.record.name,
         type: 'RRSIG',
         data: { ...second.data, signature: condensedSignature },
-        mtlSignatureCandidates: [fullSignature]
+        mtlSignatureCandidates: [invalidRootFullSignature, invalidSignatureFullSignature, fullSignature]
     };
 
     const result = verifyRecordRrsig([second.record], rrsig, dnskey, second.record.name);
     assert.equal(result.verified, true, result.reason);
     assert.equal(verifyRecordRrsig([second.record], {
         ...rrsig, mtlSignatureCandidates: []
+    }, dnskey, second.record.name).verified, false);
+    const malformedFullSignature = Buffer.concat([condensedSignature, ladder.subarray(0, -1)]);
+    assert.equal(verifyRecordRrsig([second.record], {
+        ...rrsig,
+        data: { ...rrsig.data, signature: malformedFullSignature }
     }, dnskey, second.record.name).verified, false);
 });
 
