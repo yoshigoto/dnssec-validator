@@ -103,7 +103,7 @@ npm test
 
 署名検証テストでは、対応する全アルゴリズムと8種類のレコードを対象に、RRset の順序や TTL の違いを許容すること、データや署名の改ざんを拒否することを確認します。API を通した信頼の連鎖や、NSEC / NSEC3 による NODATA・NXDOMAIN の証明もテストします。
 
-ML-DSA-44 は固定ベクトルを使い、署名を再生成せずに検証します。このベクトルはプロジェクト内で作成したもので、公式の適合性ベクトルではなく、実際の権威サーバーとの相互運用を保証するものでもありません。秘密鍵は含まず、通常のテストに OpenSSL や外部通信は不要です。
+通常の ML-DSA-44 (algorithm 18) は固定ベクトルを使い、署名を再生成せずに検証します。このベクトルはプロジェクト内で作成したもので、公式の適合性ベクトルではなく、実際の権威サーバーとの相互運用を保証するものでもありません。MTL-ML-DSA-44 (algorithm 19) は [draft-07](https://datatracker.ietf.org/doc/draft-kaizer-dnsop-ml-dsa-mtl-dnssec/07/) に従い、cSHAKE128 の Merkle 認証パスと署名済みラダーを検証します。秘密鍵は含まず、通常のテストに外部通信は不要です。
 
 画面テストは jsdom で HTML とクライアントスクリプトを読み込み、DOM の構造や API 応答に応じた表示を確認します。実ブラウザーでのレイアウト、レスポンシブ表示、CSS・CSP の適用を検証する E2E テストではありません。
 
@@ -202,7 +202,7 @@ Content-Type: application/json
 - RSA: RSASHA1、RSASHA1-NSEC3-SHA1、RSASHA256、RSASHA512
 - ECDSA: ECDSAP256SHA256、ECDSAP384SHA384
 - EdDSA: ED25519、ED448
-- ML-DSA: ML-DSA-44
+- ML-DSA: ML-DSA-44、MTL-ML-DSA-44 (algorithm 19)
 
 ネームサーバーの IP アドレスは `dns-self-resolver` の TTL 付きプロセス内キャッシュに保存されます。DNS 応答キャッシュとレート制限の記録は、期限切れのものを定期的に削除します。DNS 応答キャッシュのエントリ数の上限（20,000 件）は `dns-self-resolver` の `createDnsResponseCache` で指定しています。API のレート制限は接続元 IP アドレスあたり1分60回で、IPv6 は `/64` 単位で集計します。カウントは最初のリクエストから60秒後にリセットされます。リバースプロキシ経由では、プロキシが付与した `X-Forwarded-For` の IP アドレスを使います。
 
@@ -216,7 +216,7 @@ Content-Type: application/json
 - 問い合わせ先がプライベート、ループバック、リンクローカル、CGNAT、ドキュメント用、マルチキャストなどの内部・特殊用途アドレスの場合、DNS 問い合わせを送信しません（DNS 経由の SSRF 対策）。
 - 宛先判定は `dns-self-resolver` の `isPublicDnsServerAddress` を選択し、委任チェッカーと共通化しています。IPv6 は `2000::/3` 内に限定し、Teredo、ベンチマーク、ORCHID / ORCHIDv2、文書用、6to4 の範囲と `%` 付きアドレスを拒否します。従来の除外リスト方式より許可範囲を狭めています。入れ子の NS 名前解決と TCP 再試行にも同じ制限を適用します。
 - RFC 9276 に従い、反復回数が150を超える NSEC3 は不在証明に使いません。1回の解析で計算する NSEC3 ハッシュの数にも上限を設けています。
-- KeyTrap などの CPU 枯渇攻撃に備え、処理件数に上限を設けています。DNSKEY RRset は32件、DS RRset は16件、1つの RRset で検証する RRSIG は8件、NSEC / NSEC3 は32件、NS 名は1ゾーンあたり16件までです。RSA 鍵は4096ビットまでで、公開指数の長さにも上限があります。
+- KeyTrap などの CPU 枯渇攻撃に備え、処理件数に上限を設けています。DNSKEY RRset は32件、DS RRset は16件、1つの RRset で検証する RRSIG は8件、NSEC / NSEC3 は32件、NS 名は1ゾーンあたり16件までです。RSA 鍵は4096ビットまでで、公開指数の長さにも上限があります。MTL の認証パスは64段、応答内で共有する署名済みラダー候補は32件までです。
 
 この検証は、親ゾーンの DNSKEY を DS の署名検証に使いますが、その DNSKEY をルートのトラストアンカーまで遡って検証するものではありません。結果は「親と子の委任関係が DNSSEC として整合しているか」の診断です。経路上の攻撃者が親側の応答まで偽装する場合には、完全な検証済みリゾルバー（`delv` など）の結果と併せて確認してください。
 
@@ -236,6 +236,7 @@ Content-Type: application/json
 - [dns-packet](https://github.com/mafintosh/dns-packet): DNS パケットのエンコード / デコード
 - [dns-self-resolver](https://github.com/yoshigoto/dns-self-resolver): DNS 問い合わせ、ネームサーバー名の自己解決、グルー判定
 - [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum): ML-DSA-44 署名の検証
+- [@noble/hashes](https://github.com/paulmillr/noble-hashes): MTL の cSHAKE128 ハッシュ
 
 ## 注意事項
 

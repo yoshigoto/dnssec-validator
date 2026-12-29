@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
+import { cshake128 } from '@noble/hashes/sha3-addons.js';
 import dnsPacket from 'dns-packet';	// https://github.com/mafintosh/dns-packet
 import dnsTypes from 'dns-packet/types.js';
 import {
@@ -70,6 +71,13 @@ const MAX_DNSKEY_RRSET_SIZE = 32; // これを超える DNSKEY RRset は異常�
 const MAX_DS_RRSET_SIZE = 16; // これを超える DS RRset は異常として拒否する (DS×DNSKEY×RRSIG の組合せ爆発対策)
 const MAX_RSA_MODULUS_BYTES = 512; // RFC 3110: RSA 鍵長は 4096 ビットまで
 const MAX_RSA_EXPONENT_BYTES = 8; // 巨大な公開指数による検証コスト増大を防ぐ
+const MAX_MTL_AUTHENTICATION_PATH_LENGTH = 64;
+const MAX_MTL_LADDER_CANDIDATES = 32;
+const ML_DSA_44_PUBLIC_KEY_LENGTH = 1312;
+const ML_DSA_44_SIGNATURE_LENGTH = 2420;
+const MTL_CONDENSED_HEADER_LENGTH = 76;
+const MTL_SIGNED_LADDER_HEADER_LENGTH = 36;
+const MIN_MTL_FULL_SIGNATURE_LENGTH = MTL_CONDENSED_HEADER_LENGTH + MTL_SIGNED_LADDER_HEADER_LENGTH + 32 + 4 + ML_DSA_44_SIGNATURE_LENGTH;
 const MAX_NAMESERVERS_PER_ZONE = 16; // 比較・解決の対象とする NS 名の上限 (大量 NS による増幅対策)
 const MAX_PARENT_DS_QUERY_SERVERS = 4;
 
@@ -270,6 +278,11 @@ async function getResourceRecord(domain, serverIp, rType, options = {}) {
 
     const normalizedDomain = normalizeDnsName(domain);
     const answers = res.answers || [];
+    const allRrsigRecords = [...answers, ...(res.authorities || []), ...(res.additionals || [])]
+        .filter(record => record.type === 'RRSIG' && record.data.algorithm === 19 &&
+            Buffer.isBuffer(record.data.signature) && record.data.signature.length >= MIN_MTL_FULL_SIGNATURE_LENGTH)
+        .slice(0, MAX_MTL_LADDER_CANDIDATES);
+    const mtlSignatureCandidates = allRrsigRecords.map(record => record.data.signature);
     const resourceRecords = [];
     const rrsigRecords = [];
     for (const answer of answers) {
@@ -300,6 +313,9 @@ async function getResourceRecord(domain, serverIp, rType, options = {}) {
         ) {
             denialRrsigRecords.push(record);
         }
+    }
+    for (const signature of [...rrsigRecords, ...denialRrsigRecords]) {
+        signature.mtlSignatureCandidates = mtlSignatureCandidates;
     }
     return { resourceRecords, rrsigRecords, denialRecords, denialRrsigRecords, rcode: res.rcode };
 }
@@ -800,6 +816,182 @@ function verifyMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, a
     }
 }
 
+function readMtlUint64(buffer, offset) {
+    return buffer.readBigUInt64BE(offset);
+}
+
+function parseMtlCondensedSignature(signature) {
+    if (!Buffer.isBuffer(signature) || signature.length < MTL_CONDENSED_HEADER_LENGTH) {
+        throw new Error('MTL condensed signature is truncated');
+    }
+    if (signature.readUInt16BE(0) !== 0) throw new Error('MTL condensed signature has unsupported flags');
+    const siblingCount = signature.readUInt16BE(MTL_CONDENSED_HEADER_LENGTH - 2);
+    if (siblingCount > MAX_MTL_AUTHENTICATION_PATH_LENGTH) {
+        throw new Error('MTL authentication path is too long');
+    }
+    const end = MTL_CONDENSED_HEADER_LENGTH + siblingCount * 16;
+    if (signature.length < end) throw new Error('MTL sibling hashes are truncated');
+    const leafIndex = readMtlUint64(signature, 50);
+    const rungLeft = readMtlUint64(signature, 58);
+    const rungRight = readMtlUint64(signature, 66);
+    if (leafIndex < rungLeft || leafIndex > rungRight || rungLeft > rungRight) {
+        throw new Error('MTL target rung does not contain its leaf');
+    }
+    return {
+        sid: signature.subarray(2, 34),
+        randomizer: signature.subarray(34, 50),
+        leafIndex,
+        rungLeft,
+        rungRight,
+        siblingCount,
+        siblingHashes: Array.from({ length: siblingCount }, (_, index) =>
+            signature.subarray(MTL_CONDENSED_HEADER_LENGTH + index * 16, MTL_CONDENSED_HEADER_LENGTH + (index + 1) * 16)),
+        end
+    };
+}
+
+function parseMtlSignedLadder(signature, offset, expectedSid) {
+    if (signature.length < offset + MTL_SIGNED_LADDER_HEADER_LENGTH + 2) throw new Error('MTL signed ladder is truncated');
+    const flags = signature.readUInt16BE(offset);
+    const sid = signature.subarray(offset + 2, offset + 34);
+    const rungCount = signature.readUInt16BE(offset + 34);
+    if (flags !== 0) throw new Error('MTL signed ladder has unsupported flags');
+    if (!sid.equals(expectedSid)) throw new Error('MTL condensed signature and ladder SIDs differ');
+    if (rungCount === 0) throw new Error('MTL signed ladder has no rungs');
+    const signatureLengthOffset = offset + MTL_SIGNED_LADDER_HEADER_LENGTH + rungCount * 32;
+    if (!Number.isSafeInteger(signatureLengthOffset) || signature.length < signatureLengthOffset + 4) {
+        throw new Error('MTL rung data is truncated');
+    }
+    const signedLength = signatureLengthOffset - offset;
+    const signatureLength = signature.readUInt32BE(signatureLengthOffset);
+    const signatureOffset = signatureLengthOffset + 4;
+    if (signatureLength !== ML_DSA_44_SIGNATURE_LENGTH || signature.length !== signatureOffset + signatureLength) {
+        throw new Error('MTL underlying ML-DSA-44 signature has an invalid length');
+    }
+    const rungs = [];
+    for (let index = 0; index < rungCount; index++) {
+        const rungOffset = offset + MTL_SIGNED_LADDER_HEADER_LENGTH + index * 32;
+        const left = readMtlUint64(signature, rungOffset);
+        const right = readMtlUint64(signature, rungOffset + 8);
+        if (left > right) throw new Error('MTL rung has an invalid index range');
+        rungs.push({ left, right, hash: signature.subarray(rungOffset + 16, rungOffset + 32) });
+    }
+    return {
+        sid,
+        signedData: signature.subarray(offset, offset + signedLength),
+        underlyingSignature: signature.subarray(signatureOffset),
+        rungs
+    };
+}
+
+function mtlLeafHash(sid, randomizer, leafIndex, message) {
+    const index = Buffer.alloc(8);
+    index.writeBigUInt64BE(leafIndex);
+    const input = Buffer.concat([sid, randomizer, index, Buffer.from([0]), message]);
+    return Buffer.from(cshake128(input, { dkLen: 16, personalization: Buffer.from('MTLLEAF') }));
+}
+
+function mtlInternalHash(sid, left, right, leftHash, rightHash) {
+    const input = Buffer.alloc(80);
+    sid.copy(input, 0);
+    input.writeBigUInt64BE(left, 32);
+    input.writeBigUInt64BE(right, 40);
+    leftHash.copy(input, 48);
+    rightHash.copy(input, 64);
+    return Buffer.from(cshake128(input, { dkLen: 16, personalization: Buffer.from('MTLINT') }));
+}
+
+function verifyMtlAuthenticationPath(condensed, message, ladder) {
+    let nodeLeft = condensed.leafIndex;
+    let nodeRight = condensed.leafIndex;
+    let nodeHash = mtlLeafHash(condensed.sid, condensed.randomizer, condensed.leafIndex, message);
+
+    for (const siblingHash of condensed.siblingHashes) {
+        const span = nodeRight - nodeLeft + 1n;
+        const parentSpan = span * 2n;
+        let siblingLeft;
+        let siblingRight;
+        let leftHash;
+        let rightHash;
+        if (nodeLeft % parentSpan === 0n) {
+            siblingLeft = nodeRight + 1n;
+            siblingRight = siblingLeft + span - 1n;
+            leftHash = nodeHash;
+            rightHash = siblingHash;
+        } else {
+            siblingLeft = nodeLeft - span;
+            siblingRight = nodeLeft - 1n;
+            leftHash = siblingHash;
+            rightHash = nodeHash;
+        }
+        if (siblingLeft < condensed.rungLeft || siblingRight > condensed.rungRight) {
+            throw new Error('MTL authentication path extends outside the target rung');
+        }
+        const parentLeft = siblingLeft < nodeLeft ? siblingLeft : nodeLeft;
+        const parentRight = siblingRight > nodeRight ? siblingRight : nodeRight;
+        nodeHash = mtlInternalHash(condensed.sid, parentLeft, parentRight, leftHash, rightHash);
+        nodeLeft = parentLeft;
+        nodeRight = parentRight;
+    }
+
+    if (nodeLeft !== condensed.rungLeft || nodeRight !== condensed.rungRight) {
+        throw new Error('MTL authentication path does not reach the target rung');
+    }
+    const rung = ladder.rungs.find(candidate =>
+        candidate.left === condensed.rungLeft && candidate.right === condensed.rungRight);
+    if (!rung || !nodeHash.equals(rung.hash)) throw new Error('MTL authentication path does not match the signed rung');
+}
+
+function verifyMTLMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm, candidates = []) {
+    if (algorithm !== 19) {
+        return { verified: false, reason: `未対応のMTL-ML-DSAアルゴリズム [${algorithm}]` };
+    }
+    try {
+        if (!Buffer.isBuffer(publicKeyBuffer) || publicKeyBuffer.length !== ML_DSA_44_PUBLIC_KEY_LENGTH) {
+            throw new Error('DNSKEY public key has an invalid ML-DSA-44 length');
+        }
+        if (!Buffer.isBuffer(signatureBuffer)) throw new Error('RRSIG signature is missing');
+        const condensed = parseMtlCondensedSignature(signatureBuffer);
+        const rungWidth = condensed.rungRight - condensed.rungLeft + 1n;
+        if ((rungWidth & (rungWidth - 1n)) !== 0n || condensed.rungLeft % rungWidth !== 0n) {
+            throw new Error('MTL target rung is not a perfect binary tree');
+        }
+        let expectedPathLength = 0;
+        for (let width = rungWidth; width > 1n; width >>= 1n) expectedPathLength++;
+        if (condensed.siblingCount !== expectedPathLength) {
+            throw new Error('MTL authentication path length does not match the target rung');
+        }
+        const hasSignedLadder = signatureBuffer.length > condensed.end;
+        const signatureCandidates = hasSignedLadder
+            ? [signatureBuffer]
+            : candidates.filter(Buffer.isBuffer).slice(0, MAX_MTL_LADDER_CANDIDATES);
+        let candidateFailure = '';
+        for (const candidate of signatureCandidates) {
+            try {
+                const candidateCondensed = parseMtlCondensedSignature(candidate);
+                if (candidate.length === candidateCondensed.end) continue;
+                if (!candidateCondensed.sid.equals(condensed.sid)) continue;
+                const ladder = parseMtlSignedLadder(candidate, candidateCondensed.end, candidateCondensed.sid);
+                if (!ladder.rungs.some(rung =>
+                    rung.left === candidateCondensed.rungLeft && rung.right === candidateCondensed.rungRight)) {
+                    throw new Error('MTL full signature does not contain its target rung');
+                }
+                if (!ladder.rungs.some(rung => rung.left === condensed.rungLeft && rung.right === condensed.rungRight)) continue;
+                verifyMtlAuthenticationPath(condensed, messageBuffer, ladder);
+                if (!ml_dsa44.verify(ladder.underlyingSignature, ladder.signedData, publicKeyBuffer)) {
+                    throw new Error('MTL-ML-DSA-44 signed ladder signature verification failed');
+                }
+                return { verified: true, reason: '' };
+            } catch (error) {
+                candidateFailure = error.message;
+            }
+        }
+        throw new Error(candidateFailure || 'No matching signed MTL ladder was found');
+    } catch (error) {
+        return { verified: false, reason: `MTL-ML-DSA-44署名検証に失敗しました: ${error.message}` };
+    }
+}
+
 // --- ヘルパー関数: ドメイン名を DNSワイヤーフォーマットに変換 (正規化・非圧縮) ---
 function encodeDomainNameCanonical(domain) {
     const labels = domain.replace(/\.$/, '').toLowerCase().split('.');
@@ -994,6 +1186,8 @@ function verifyRRSIGSignature(rrset, rrsig, dnskeyRecord, domain) {
         signatureResult = verifyEdDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm);
     } else if (algorithm === 18) {
         signatureResult = verifyMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm);
+    } else if (algorithm === 19) {
+        signatureResult = verifyMTLMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm, rrsig.mtlSignatureCandidates);
     } else {
         return { verified: false, reason: `未対応の暗号アルゴリズム [${algorithm}]` };
     }
@@ -1198,6 +1392,8 @@ function verifyDSSignature(dsRecords, rrsig, dnskeyRecord, zoneName) {
         signatureResult = verifyEdDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm);
     } else if (algorithm === 18) {
         signatureResult = verifyMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm);
+    } else if (algorithm === 19) {
+        signatureResult = verifyMTLMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer, algorithm, rrsig.mtlSignatureCandidates);
     } else {
         return { verified: false, reason: `未対応の暗号アルゴリズム [${algorithm}]` };
     }
@@ -1344,6 +1540,9 @@ function verifyRecordRrsig(records, rrsig, dnskeyRecord, domain) {
     if (dnskeyRecord.data.algorithm === 18) {
         return verifyMLDSASignature(publicKey, signature, message, dnskeyRecord.data.algorithm);
     }
+    if (dnskeyRecord.data.algorithm === 19) {
+        return verifyMTLMLDSASignature(publicKey, signature, message, dnskeyRecord.data.algorithm, rrsig.mtlSignatureCandidates);
+    }
     return { verified: false, reason: `未対応の暗号アルゴリズム [${dnskeyRecord.data.algorithm}]` };
 }
 
@@ -1396,6 +1595,9 @@ function verifyDenialRecordRrsig(record, rrsig, dnskeyRecord) {
     }
     if (dnskeyRecord.data.algorithm === 18) {
         return verifyMLDSASignature(publicKey, signature, message, dnskeyRecord.data.algorithm);
+    }
+    if (dnskeyRecord.data.algorithm === 19) {
+        return verifyMTLMLDSASignature(publicKey, signature, message, dnskeyRecord.data.algorithm, rrsig.mtlSignatureCandidates);
     }
     return { verified: false, reason: `未対応の暗号アルゴリズム [${dnskeyRecord.data.algorithm}]` };
 }
@@ -2274,6 +2476,7 @@ export {
     encodeDomainNameCanonical,
     checkSignatureExpiration,
     verifyMLDSASignature,
+    verifyMTLMLDSASignature,
     createARecordValidation,
     isValidationSuccessful,
     classifyValidationResult,
