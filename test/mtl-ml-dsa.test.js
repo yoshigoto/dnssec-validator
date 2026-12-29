@@ -84,13 +84,16 @@ function makeCondensed(message, leafIndex, rungLeft, rungRight, siblingHashes) {
     return header;
 }
 
-function makeLadder(rungLeft, rungRight, hash) {
-    const signedData = Buffer.alloc(68);
+function makeLadder(rungs) {
+    const signedData = Buffer.alloc(36 + rungs.length * 32);
     sid.copy(signedData, 2);
-    signedData.writeUInt16BE(1, 34);
-    signedData.writeBigUInt64BE(BigInt(rungLeft), 36);
-    signedData.writeBigUInt64BE(BigInt(rungRight), 44);
-    hash.copy(signedData, 52);
+    signedData.writeUInt16BE(rungs.length, 34);
+    rungs.forEach((rung, index) => {
+        const offset = 36 + index * 32;
+        signedData.writeBigUInt64BE(BigInt(rung.left), offset);
+        signedData.writeBigUInt64BE(BigInt(rung.right), offset + 8);
+        rung.hash.copy(signedData, offset + 16);
+    });
     const signature = Buffer.from(ml_dsa44.sign(signedData, signingKey.secretKey));
     const signatureLength = Buffer.alloc(4);
     signatureLength.writeUInt32BE(signature.length);
@@ -104,7 +107,7 @@ function makeRrsigSignature(message, leafIndex, rungLeft, rungRight, siblingHash
 test('MTL-ML-DSA-44 verifies a single-leaf signed ladder and rejects malformed or tampered data', () => {
     const fixture = makeRrsig('www.example.test', '192.0.2.1');
     const root = leafHash(fixture.message, 0);
-    const ladder = makeLadder(0, 0, root);
+    const ladder = makeLadder([{ left: 0, right: 0, hash: root }]);
     const signature = makeRrsigSignature(fixture.message, 0, 0, 0, [], ladder);
     const rrsig = { name: fixture.record.name, type: 'RRSIG', data: { ...fixture.data, signature } };
     const verify = (record = fixture.record, candidate = rrsig) =>
@@ -135,10 +138,10 @@ test('MTL-ML-DSA-44 verifies a condensed signature using a deduplicated ladder i
     const root = Buffer.from(cshake128(Buffer.concat([
         sid, uint64(0), uint64(1), firstLeaf, secondLeaf
     ]), { dkLen: 16, personalization: Buffer.from('MTLINT') }));
-    const ladder = makeLadder(0, 1, root);
+    const ladder = makeLadder([{ left: 0, right: 1, hash: root }]);
     const fullSignature = makeRrsigSignature(first.message, 0, 0, 1, [secondLeaf], ladder);
     const condensedSignature = makeRrsigSignature(second.message, 1, 0, 1, [firstLeaf]);
-    const invalidRootLadder = makeLadder(0, 1, Buffer.alloc(16, 0xff));
+    const invalidRootLadder = makeLadder([{ left: 0, right: 1, hash: Buffer.alloc(16, 0xff) }]);
     const invalidRootFullSignature = makeRrsigSignature(first.message, 0, 0, 1, [secondLeaf], invalidRootLadder);
     const invalidSignatureLadder = Buffer.from(ladder);
     invalidSignatureLadder[invalidSignatureLadder.length - 1] ^= 1;
@@ -160,6 +163,37 @@ test('MTL-ML-DSA-44 verifies a condensed signature using a deduplicated ladder i
         ...rrsig,
         data: { ...rrsig.data, signature: malformedFullSignature }
     }, dnskey, second.record.name).verified, false);
+});
+
+test('MTL-ML-DSA-44 verifies a two-level path to a later rung and rejects altered or truncated proofs', () => {
+    const messages = Array.from({ length: 14 }, (_, index) => Buffer.from(`rrset-${index}`));
+    const leaves = messages.map((message, index) => leafHash(message, index));
+    const hashNode = (left, right, leftHash, rightHash) => Buffer.from(cshake128(Buffer.concat([
+        sid, uint64(left), uint64(right), leftHash, rightHash
+    ]), { dkLen: 16, personalization: Buffer.from('MTLINT') }));
+    const rung8To9 = hashNode(8, 9, leaves[8], leaves[9]);
+    const rung10To11 = hashNode(10, 11, leaves[10], leaves[11]);
+    const targetRungHash = hashNode(8, 11, rung8To9, rung10To11);
+    const ladder = makeLadder([
+        { left: 0, right: 7, hash: Buffer.alloc(16, 1) },
+        { left: 8, right: 11, hash: targetRungHash },
+        { left: 12, right: 13, hash: Buffer.alloc(16, 2) }
+    ]);
+    const condensed = makeCondensed(messages[9], 9, 8, 11, [leaves[8], rung10To11]);
+    const signature = Buffer.concat([condensed, ladder]);
+    const verify = candidate => verifyMTLMLDSASignature(
+        dnskey.data.key, candidate, messages[9], 19
+    );
+
+    assert.deepEqual(verify(signature), { verified: true, reason: '' });
+
+    const alteredSibling = Buffer.from(signature);
+    alteredSibling[76] ^= 1;
+    assert.equal(verify(alteredSibling).verified, false);
+
+    const truncatedLaterRung = Buffer.from(signature);
+    truncatedLaterRung.writeUInt16BE(4, condensed.length + 34);
+    assert.equal(verify(truncatedLaterRung).verified, false);
 });
 
 test('getResourceRecord shares signed MTL ladders across RRSIGs in the same DNS response', async () => {
