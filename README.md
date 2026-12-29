@@ -37,7 +37,7 @@ https://www.on-link.jp/dnssec-validator/?domain=example.com&recordType=AAAA
 
 ### 動作環境
 
-- Node.js 18 以上（`.nvmrc` は 22 を指定。`nvm` の利用を推奨）
+- Node.js 22.22.2 以降のサポート対象系列（22.x は 22.22.2 以上、24.x は 24.15.0 以上、26.x 以降。`.nvmrc` は現行 LTS の 26 を指定）
 - 外部の権威 DNS サーバーへ UDP/TCP 53 番ポートで接続できるネットワーク
 
 ### 起動方法
