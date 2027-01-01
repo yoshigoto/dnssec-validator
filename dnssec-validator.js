@@ -1189,6 +1189,14 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
                 (response.proposed || []).map(record => JSON.stringify(record)).sort()])));
         if (fingerprints.size > 1) different = true;
     }
+    result.crossTypeDifferent = result.servers.some(({ cds, cdnskey }) => {
+        if (!cds || !cdnskey || ['error', 'delete'].includes(cds.status) || ['error', 'delete'].includes(cdnskey.status)) return false;
+        const keys = response => [...new Set((response.proposed || [])
+            .filter(record => record.digestType === 2)
+            .map(record => JSON.stringify(record)))].sort();
+        return JSON.stringify(keys(cds)) !== JSON.stringify(keys(cdnskey));
+    });
+    if (result.crossTypeDifferent) different = true;
     result.status = different ? 'inconsistent' : result.errors.length || !result.servers.length ? 'incomplete' : 'consistent';
     return result;
 }

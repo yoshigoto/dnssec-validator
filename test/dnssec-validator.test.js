@@ -1023,6 +1023,7 @@ test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未
     };
     const matching = await diagnoseProposalConsistency(name, parent, delegation, options);
     assert.equal(matching.status, 'consistent');
+    assert.equal(matching.crossTypeDifferent, false);
     assert.equal(matching.servers.length, 4);
     assert.equal(queried.length, 8);
     assert.ok(queried.includes('192.0.2.3/CDS'));
@@ -1038,6 +1039,16 @@ test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未
             : options.queryDirectlyUDP(...args)
     });
     assert.equal(different.status, 'inconsistent');
+    const otherKey = { ...key, key: Buffer.from('different-public-key') };
+    const crossType = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+            answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(otherKey) }]
+        })
+    });
+    assert.equal(crossType.status, 'inconsistent');
+    assert.equal(crossType.crossTypeDifferent, true);
     const unresolved = await diagnoseProposalConsistency(name, parent, delegation, {
         ...options, resolveAddresses: async () => { throw new Error('address lookup failed'); }
     });

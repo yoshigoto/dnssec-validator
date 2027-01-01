@@ -84,6 +84,7 @@ function translate(value) {
         ['応答が一致', 'Responses match'],
         ['応答が不一致', 'Responses differ'],
         ['確認が不完全', 'Check incomplete'],
+        ['CDS と CDNSKEY が示す鍵に差分あり', 'CDS and CDNSKEY reference different keys'],
         ['親の委任NS RRset', 'Parent delegated NS RRset'],
         ['親のDS RRset', 'Parent DS RRset'],
         ['子の権威NS RRset', 'Child authoritative NS RRset'],
@@ -313,6 +314,7 @@ function renderDsProposal(diagnosis) {
             const consistency = diagnosis.consistency;
             const status = { consistent: '応答が一致', inconsistent: '応答が不一致', incomplete: '確認が不完全' };
             addLine('CDS/CDNSKEY の権威サーバー間診断: ' + status[consistency.status]);
+            if (consistency.crossTypeDifferent) addLine('CDS と CDNSKEY が示す鍵に差分あり');
             for (const server of consistency.servers || []) {
                 addLine(`${server.name} (${server.ip}): CDS ${server.cds?.status || 'error'} / CDNSKEY ${server.cdnskey?.status || 'error'}`);
             }
