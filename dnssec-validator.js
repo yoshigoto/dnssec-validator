@@ -370,6 +370,19 @@ async function compareAuthorityRecordSets(zoneApex, nameservers, recordType, opt
             }
             const sections = recordType === 'NS' ? [...(response.answers || []), ...(response.authorities || [])] : (response.answers || []);
             const records = sections.filter(record => record.type === recordType && normalizeResolverDnsName(record.name) === normalizedApex);
+            if (recordType === 'NS' && records.length === 0) {
+                throw new Error('NS RRsetが空です');
+            }
+            if (options.expectAuthoritative && records.length === 0 && ['DS', 'DNSKEY'].includes(recordType)) {
+                const soaRecords = (response.authorities || []).filter(record =>
+                    record.type === 'SOA' &&
+                    (recordType === 'DNSKEY'
+                        ? normalizeResolverDnsName(record.name) === normalizedApex
+                        : isProperAncestorZone(record.name, normalizedApex)));
+                if (soaRecords.length === 0) {
+                    throw new Error(`${recordType}不在応答に適切な権威SOAがありません`);
+                }
+            }
             const values = [...new Set(records.map(record => JSON.stringify(getAuthorityRecordValue(record))))].sort();
             return {
                 name,
@@ -1064,12 +1077,13 @@ function compareProposedDs(proposals, parentDs) {
 }
 
 async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}) {
-    const result = { parentDs: [], cds: null, cdnskey: null, notes: [] };
-    if (!parentDsInfo || parentDsInfo.rcode !== 'NOERROR') {
+    const parentDsKnown = Boolean(parentDsInfo && parentDsInfo.rcode === 'NOERROR');
+    const result = { parentDs: [], parentDsKnown, cds: null, cdnskey: null, notes: [] };
+    if (!parentDsKnown) {
         result.notes.push('親側DSを確認できないため、提案との差分は判定できません。');
-        return result;
+    } else {
+        result.parentDs = parentDsInfo.resourceRecords.filter(record => normalizeDomainName(record.name) === normalizeDomainName(zoneApex)).map(record => dsSummary(record.data));
     }
-    result.parentDs = parentDsInfo.resourceRecords.filter(record => normalizeDomainName(record.name) === normalizeDomainName(zoneApex)).map(record => dsSummary(record.data));
     const [cdsResponse, cdnskeyResponse] = await Promise.allSettled([
         getResourceRecord(zoneApex, childIp, 'CDS', options),
         getResourceRecord(zoneApex, childIp, 'CDNSKEY', options)
@@ -1097,7 +1111,13 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
             } else if (deletionCount) {
                 result[type] = { status: 'delete', proposed: [], toAdd: [], toRemove: result.parentDs };
             } else if (type === 'cds') {
-                result[type] = compareProposedDs(proposals, result.parentDs);
+                const comparison = compareProposedDs(proposals, result.parentDs);
+                result[type] = parentDsKnown ? comparison : {
+                    ...comparison,
+                    status: proposals.length ? 'unverified' : 'absent',
+                    toAdd: [],
+                    toRemove: []
+                };
             } else {
                 const digestTypes = [2, ...new Set(result.parentDs.map(record => record.digestType).filter(digestType => digestType === 4))];
                 const hashes = { 2: 'sha256', 4: 'sha384' };
@@ -1107,7 +1127,13 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
                     digestType,
                     digest: crypto.createHash(hashes[digestType]).update(encodeDomainNameCanonical(zoneApex)).update(buildDnskeyFullRdata(key)).digest('hex')
                 })));
-                result[type] = compareProposedDs(dsRecords, result.parentDs);
+                const comparison = compareProposedDs(dsRecords, result.parentDs);
+                result[type] = parentDsKnown ? comparison : {
+                    ...comparison,
+                    status: proposals.length ? 'unverified' : 'absent',
+                    toAdd: [],
+                    toRemove: []
+                };
                 result[type].digestTypes = digestTypes;
             }
         } catch (error) {
@@ -1118,7 +1144,7 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
         .map(record => JSON.stringify(record)).sort();
     const cdsProposal = requiredDigests(result.cds);
     const cdnskeyProposal = requiredDigests(result.cdnskey);
-    if (['match', 'different', 'delete'].includes(result.cds?.status) && ['match', 'different', 'delete'].includes(result.cdnskey?.status) &&
+    if (['match', 'different', 'delete', 'unverified'].includes(result.cds?.status) && ['match', 'different', 'delete', 'unverified'].includes(result.cdnskey?.status) &&
         ((result.cds.status === 'delete') !== (result.cdnskey.status === 'delete') || JSON.stringify(cdsProposal) !== JSON.stringify(cdnskeyProposal))) {
         result.notes.push('CDSとCDNSKEYの提案が異なる可能性があります。両方の内容を確認してください。');
     }
@@ -2214,17 +2240,15 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
         } else {
             diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: ['親側DSを取得できないため、提案との差分は判定できません。'] };
         }
-        if (parentDsInfo) {
-            try {
-                const diagnoseConsistency = validationDependencies.diagnoseProposalConsistency || diagnoseProposalConsistency;
-                diagram.dsProposal.consistency = await diagnoseConsistency(zoneApexInfo.zoneApex, parentDsInfo, {
-                    nameservers: zoneApexInfo.childNameservers,
-                    glue: zoneApexInfo.childGlue,
-                    complete: zoneApexInfo.childDelegationComplete
-                }, { resolveAddresses });
-            } catch (err) {
-                diagram.dsProposal.consistency = { status: 'incomplete', servers: [], errors: [err.message] };
-            }
+        try {
+            const diagnoseConsistency = validationDependencies.diagnoseProposalConsistency || diagnoseProposalConsistency;
+            diagram.dsProposal.consistency = await diagnoseConsistency(zoneApexInfo.zoneApex, parentDsInfo, {
+                nameservers: zoneApexInfo.childNameservers,
+                glue: zoneApexInfo.childGlue,
+                complete: zoneApexInfo.childDelegationComplete
+            }, { resolveAddresses });
+        } catch (err) {
+            diagram.dsProposal.consistency = { status: 'incomplete', servers: [], errors: [err.message] };
         }
         
         if (!parentDsInfo || parentDsInfo.resourceRecords.length === 0) {

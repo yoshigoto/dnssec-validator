@@ -980,10 +980,19 @@ test('提案なし・削除シグナル・問い合わせ失敗を区別する',
     });
     assert.equal(failed.cds.status, 'error');
     assert.equal(failed.cdnskey.status, 'error');
+    let unknownParentQueries = 0;
     const unknownParent = await diagnoseDsProposals(domain, null, '192.0.2.1', {
-        queryDirectlyUDP: async () => { throw new Error('問い合わせてはいけません'); }
+        queryDirectlyUDP: async (name, ip, cache, type) => {
+            unknownParentQueries++;
+            return { rcode: 'NOERROR', answers: [{ name, type, data: type === 'CDS'
+                ? Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest])
+                : buildDnskeyFullRdata(makeDnskeyData()) }] };
+        }
     });
-    assert.equal(unknownParent.cds, null);
+    assert.equal(unknownParent.parentDsKnown, false);
+    assert.equal(unknownParent.cds.status, 'unverified');
+    assert.equal(unknownParent.cdnskey.status, 'unverified');
+    assert.equal(unknownParentQueries, 2);
 });
 
 test('削除要求と不在・更新・他レコードの混在を不一致と判定する', async () => {
@@ -1245,6 +1254,34 @@ test('権威応答が必要な比較では非権威応答を未確認にする',
     assert.equal(result.servers[0].status, 'error');
 });
 
+test('空の権威NS RRsetと適切なSOAがないDS/DNSKEY不在応答を拒否する', async () => {
+    const check = (type, response) => compareAuthorityRecordSets('child.example.test', ['ns.example.test'], type, {
+        expectAuthoritative: true,
+        resolveAddresses: async () => ['192.0.2.1'],
+        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, ...response })
+    });
+    const emptyNs = await check('NS', { answers: [] });
+    assert.equal(emptyNs.complete, false);
+    assert.equal(emptyNs.servers[0].status, 'error');
+    const noSoaDs = await check('DS', { answers: [] });
+    assert.equal(noSoaDs.complete, false);
+    assert.match(noSoaDs.servers[0].error, /SOA/);
+    const wrongSoaDnskey = await check('DNSKEY', {
+        answers: [], authorities: [{ name: 'example.test', type: 'SOA', data: {} }]
+    });
+    assert.equal(wrongSoaDnskey.complete, false);
+    const validNoDs = await check('DS', {
+        answers: [], authorities: [{ name: 'example.test', type: 'SOA', data: {} }]
+    });
+    assert.equal(validNoDs.complete, true);
+    assert.equal(validNoDs.consistent, true);
+    const validNoDnskey = await check('DNSKEY', {
+        answers: [], authorities: [{ name: 'child.example.test', type: 'SOA', data: {} }]
+    });
+    assert.equal(validNoDnskey.complete, true);
+    assert.equal(validNoDnskey.consistent, true);
+});
+
 test('out-of-bailiwick の参照アドレスは使わず NS 名を自己解決する', async () => {
     const requests = [];
     const resolvedNameservers = [];
@@ -1413,6 +1450,35 @@ test('子SOA探索失敗でも残った委任NSに対して提案整合性診断
             glue: { 'ns1.unsigned.example.test': ['192.0.2.10'], 'ns2.unsigned.example.test': ['192.0.2.11'] },
             complete: true
         });
+    });
+});
+
+test('親DS取得失敗でも子サーバー間の提案整合性診断を行う', async () => {
+    let observedParent;
+    await withValidationDependencies({
+        getZoneApex: async () => ({
+            zoneApex: 'child.example.test',
+            parentNs: 'ns.example.test',
+            parentNameservers: ['ns.example.test'],
+            parentDelegationComplete: true,
+            parentGlue: {},
+            currentNs: 'ns.child.example.test',
+            childNameservers: ['ns1.child.example.test', 'ns2.child.example.test'],
+            childGlue: {},
+            childDelegationComplete: true
+        }),
+        getARecord: async () => '192.0.2.1',
+        getResourceRecord: async () => { throw new Error('SERVFAIL'); },
+        diagnoseProposalConsistency: async (_zone, parent) => {
+            observedParent = parent;
+            return { status: 'inconsistent', servers: [], errors: [] };
+        }
+    }, async server => {
+        const response = await postValidate(server, 'child.example.test', '198.51.100.71');
+        const body = JSON.parse(response.body);
+        assert.equal(response.statusCode, 200);
+        assert.equal(observedParent, null);
+        assert.equal(body.diagram.dsProposal.consistency.status, 'inconsistent');
     });
 });
 

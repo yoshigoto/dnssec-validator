@@ -74,6 +74,7 @@ function translate(value) {
         ['対応するRRSIGが見つかりませんでした', 'No matching RRSIG found'],
         ['親に登録されたDS', 'DS registered with parent'],
         ['親DSと一致', 'Matches parent DS'],
+        ['親DS未確認', 'Parent DS not checked'],
         ['親DSと差分あり', 'Differs from parent DS'],
         ['提案なし', 'No proposal'],
         ['親のDS RRset全体の削除要求', 'Request to delete the entire parent DS RRset'],
@@ -303,10 +304,12 @@ function renderDsProposal(diagnosis) {
         line.textContent = sanitizeDisplayText(translate(text));
         content.appendChild(line);
     };
-    addLine('親に登録されたDS: ' + (diagnosis.parentDs.length ? diagnosis.parentDs.map(formatDs).join('、') : diagnosis.cds ? 'なし' : '未確認'));
+    addLine('親に登録されたDS: ' + (diagnosis.parentDs.length
+        ? diagnosis.parentDs.map(formatDs).join('、')
+        : diagnosis.parentDsKnown ? 'なし' : '親DS未確認'));
     for (const [label, comparison] of [['CDS', diagnosis.cds], ['CDNSKEYから算出したDS', diagnosis.cdnskey]]) {
         if (!comparison) continue;
-        const status = { match: '親DSと一致', different: '親DSと差分あり', absent: '提案なし', delete: '親のDS RRset全体の削除要求', invalid: '不正な提案', error: '取得・解析失敗' };
+        const status = { match: '親DSと一致', different: '親DSと差分あり', unverified: '親DS未確認', absent: '提案なし', delete: '親のDS RRset全体の削除要求', invalid: '不正な提案', error: '取得・解析失敗' };
         addLine(label + ': ' + status[comparison.status] + (comparison.error ? ' (' + comparison.error + ')' : ''));
         if (comparison.status === 'different') {
             for (const record of comparison.toAdd) addLine('  子の提案のみ: ' + formatDs(record));
