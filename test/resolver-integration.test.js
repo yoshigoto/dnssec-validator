@@ -10,7 +10,7 @@ import {
     resolveHostnameIPv4Self, resolveServerIPs, ROOT_SERVER_BOOTSTRAP_IP, ROOT_SERVER_IPS, setDefaultRootServers
 } from 'dns-self-resolver';
 
-import { getARecord, getResourceRecord, getZoneApex } from '../dnssec-validator.js';
+import { getARecord, getResourceRecord, getZoneApex, resolveWithValidatingResolver } from '../dnssec-validator.js';
 
 // モックが a.root-servers.net から順に試す前提のため、ルートサーバーの無作為選択を固定する
 setDefaultRootServers(ROOT_SERVER_IPS);
@@ -101,6 +101,7 @@ async function startDnsServer(t, respond) {
 
     return {
         queries,
+        udpPort: udp.address().port,
         query: (domain, serverIp, cache, type, options = {}) => {
             assert.equal(serverIp, LOCALHOST);
             const normalizedOptions = typeof options === 'boolean' ? { useEdns: options } : options;
@@ -113,6 +114,25 @@ async function startDnsServer(t, respond) {
         }
     };
 }
+
+test('ローカルリゾルバーから両アドレス種別を取得し、名前解決失敗を区別する', { timeout: TEST_TIMEOUT_MS }, async t => {
+    const server = await startDnsServer(t, query => {
+        const { name, type } = query.questions[0];
+        return {
+            flags: dnsPacket.RECURSION_DESIRED | dnsPacket.RECURSION_AVAILABLE |
+                (name.startsWith('failed.') && type === 'AAAA' ? 2 : 0),
+            answers: type === 'A' ? [
+                { name, type, ttl: 30, data: '192.0.2.1' },
+                { name, type, ttl: 30, data: '192.0.2.2' }
+            ] : []
+        };
+    });
+    const options = { server: `${LOCALHOST}:${server.udpPort}` };
+    assert.deepEqual(await resolveWithValidatingResolver('ns.example.test', options), ['192.0.2.1', '192.0.2.2']);
+    assert.deepEqual(server.queries.map(query => query.questions[0].type).sort(), ['A', 'AAAA']);
+    await assert.rejects(resolveWithValidatingResolver('failed.example.test', options));
+    await assert.rejects(resolveWithValidatingResolver('ns.example.test', { server: '8.8.8.8' }), /ループバック/);
+});
 
 function assertDnssecQuery(query, type) {
     assert.equal(query.questions[0].type, type);

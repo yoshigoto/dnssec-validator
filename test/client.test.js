@@ -417,7 +417,10 @@ test('権威サーバーの一致・差分・未確認と応答失敗、CDS/CDNS
     const ds = { keyTag: 5678, algorithm: 19, digestType: 2, digest: 'cdef' };
     result.diagram.dsProposal = {
         parentDs: [ds], cds: { status: 'different', toAdd: [ds], toRemove: [ds] },
-        cdnskey: { status: 'error', error: 'SERVFAIL' }, notes: ['自動変更しません']
+        cdnskey: { status: 'error', error: 'SERVFAIL' }, notes: ['自動変更しません'],
+        consistency: { status: 'incomplete', errors: ['address lookup failed'], servers: [
+            { name: 'ns.example.test', ip: '192.0.2.53', cds: { status: 'match' }, cdnskey: { status: 'error' } }
+        ] }
     };
     const ui = createUi(t, { respond: () => jsonResponse(result) });
     await ui.submit();
@@ -430,7 +433,7 @@ test('権威サーバーの一致・差分・未確認と応答失敗、CDS/CDNS
     assert.match(table.textContent, /192.0.2.53/);
     const proposal = ui.element('dsProposalContent');
     assert.equal(ui.element('dsProposal').style.display, 'block');
-    for (const text of ['親DSと差分あり', '子の提案のみ', '親の登録のみ', '取得・解析失敗 (SERVFAIL)', '自動変更しません', 'MTL-ML-DSA-44']) {
+    for (const text of ['親DSと差分あり', '子の提案のみ', '親の登録のみ', '取得・解析失敗 (SERVFAIL)', '自動変更しません', 'MTL-ML-DSA-44', '確認が不完全', 'address lookup failed', 'ns.example.test (192.0.2.53)']) {
         assert.ok(proposal.textContent.includes(text), text);
     }
 });

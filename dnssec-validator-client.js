@@ -80,6 +80,10 @@ function translate(value) {
         ['取得・解析失敗', 'Retrieval/parsing failed'],
         ['子の提案のみ', 'Proposed by child only'],
         ['親の登録のみ', 'Registered with parent only'],
+        ['CDS/CDNSKEY の権威サーバー間診断', 'CDS/CDNSKEY authoritative server diagnosis'],
+        ['応答が一致', 'Responses match'],
+        ['応答が不一致', 'Responses differ'],
+        ['確認が不完全', 'Check incomplete'],
         ['親の委任NS RRset', 'Parent delegated NS RRset'],
         ['親のDS RRset', 'Parent DS RRset'],
         ['子の権威NS RRset', 'Child authoritative NS RRset'],
@@ -304,6 +308,15 @@ function renderDsProposal(diagnosis) {
         if (comparison.status === 'different') {
             for (const record of comparison.toAdd) addLine('  子の提案のみ: ' + formatDs(record));
             for (const record of comparison.toRemove) addLine('  親の登録のみ: ' + formatDs(record));
+        }
+        if (diagnosis.consistency) {
+            const consistency = diagnosis.consistency;
+            const status = { consistent: '応答が一致', inconsistent: '応答が不一致', incomplete: '確認が不完全' };
+            addLine('CDS/CDNSKEY の権威サーバー間診断: ' + status[consistency.status]);
+            for (const server of consistency.servers || []) {
+                addLine(`${server.name} (${server.ip}): CDS ${server.cds?.status || 'error'} / CDNSKEY ${server.cdnskey?.status || 'error'}`);
+            }
+            for (const error of consistency.errors || []) addLine(error);
         }
     }
     for (const note of diagnosis.notes || []) addLine(note);

@@ -21,6 +21,7 @@ import {
     getResourceRecord,
     compareAuthorityRecordSets,
     diagnoseDsProposals,
+    diagnoseProposalConsistency,
     verifyDnskeyWithDs,
     verifyRecordRrsig,
     isZoneSigningKey,
@@ -1001,6 +1002,46 @@ test('CDSとCDNSKEYの順序が異なっても提案の不一致としない', a
     assert.equal(result.cds.status, 'match');
     assert.equal(result.cdnskey.status, 'match');
     assert.deepEqual(result.notes, []);
+});
+
+test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未確認にする', async () => {
+    const name = 'example.test';
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey(name, key);
+    const parent = { rcode: 'NOERROR', resourceRecords: [{ name, data: ds }] };
+    const cds = Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest]);
+    const delegation = { complete: true, nameservers: ['ns1.example.test', 'ns2.example.test'],
+        glue: { 'ns1.example.test': ['192.0.2.3'] } };
+    const queried = [];
+    const options = {
+        resolveAddresses: async ns => ns.startsWith('ns1') ? ['192.0.2.1', '2001:db8::1'] : ['192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => {
+            queried.push(`${ip}/${type}`);
+            return { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(key) }] };
+        }
+    };
+    const matching = await diagnoseProposalConsistency(name, parent, delegation, options);
+    assert.equal(matching.status, 'consistent');
+    assert.equal(matching.servers.length, 4);
+    assert.equal(queried.length, 8);
+    assert.ok(queried.includes('192.0.2.3/CDS'));
+    const failed = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (...args) => args[1] === '192.0.2.2' ? { error: 'TIMEOUT' } : options.queryDirectlyUDP(...args)
+    });
+    assert.equal(failed.status, 'incomplete');
+    const different = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (...args) => args[1] === '192.0.2.2'
+            ? { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [] }
+            : options.queryDirectlyUDP(...args)
+    });
+    assert.equal(different.status, 'inconsistent');
+    const unresolved = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options, resolveAddresses: async () => { throw new Error('address lookup failed'); }
+    });
+    assert.equal(unresolved.status, 'incomplete');
 });
 
 test('権威サーバー間のNS RRsetを順序に依存せず比較する', async () => {
