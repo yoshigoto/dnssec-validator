@@ -452,6 +452,22 @@ test('単一サーバーの提案が両方取得できなくても整合性診�
     assert.match(content, /address lookup failed/);
 });
 
+test('親DS未確認の提案状態を英語表示する', async t => {
+    const result = makeResult();
+    result.diagram.dsProposal = {
+        parentDs: [], parentDsKnown: false,
+        cds: { status: 'unverified', proposed: [] },
+        cdnskey: { status: 'unverified', proposed: [] },
+        notes: []
+    };
+    const ui = createUi(t, { search: '?lang=en', respond: () => jsonResponse(result) });
+    await ui.submit();
+    const content = ui.element('dsProposalContent').textContent;
+    assert.match(content, /DS registered with parent: Parent DS not checked/);
+    assert.equal((content.match(/Parent DS not checked/g) || []).length, 3);
+    assert.doesNotMatch(content, /親DS/);
+});
+
 test('アルゴリズム推奨は署名用途と検証用途を分けて表示する', async t => {
     const result = makeResult();
     result.diagram.child.aRecordValidation.signatures[0].algorithm = 10;
