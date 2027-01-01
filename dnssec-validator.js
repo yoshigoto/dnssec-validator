@@ -347,6 +347,29 @@ function summarizeAuthorityRecord(record) {
     return normalizeResolverDnsName(record.data);
 }
 
+function getGlueAddresses(glue, name) {
+    if (glue instanceof Map) return glue.get(name) || [];
+    return glue && Object.hasOwn(glue, name) ? glue[name] : [];
+}
+
+function addGlueAddress(glue, name, address) {
+    if (!Object.hasOwn(glue, name)) {
+        Object.defineProperty(glue, name, { value: [], enumerable: true, configurable: true });
+    }
+    glue[name].push(address);
+}
+
+function collectInBailiwickGlue(nsRecords, additionals, delegatedZone) {
+    const glue = {};
+    const names = nsRecords.map(record => normalizeResolverDnsName(record.data));
+    for (const record of additionals || []) {
+        if (isInBailiwickGlue(record, names, delegatedZone) && net.isIP(record.data)) {
+            addGlueAddress(glue, normalizeResolverDnsName(record.name), record.data);
+        }
+    }
+    return glue;
+}
+
 async function compareAuthorityRecordSets(zoneApex, nameservers, recordType, options = {}) {
     const queryUdp = options.queryDirectlyUDP || queryPublicNameserverUDP;
     const dnsResponseCache = options.dnsResponseCache || dnssecResponseCache;
@@ -589,14 +612,7 @@ async function getZoneApex(domain, options = {}) {
                 parentGlue = childGlue;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
                 childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE;
-                childGlue = {};
-                for (const record of additionals) {
-                    if ((record.type === 'A' || record.type === 'AAAA') &&
-                        childNameservers.some(name => normalizeResolverDnsName(name) === normalizeResolverDnsName(record.name)) && net.isIP(record.data)) {
-                        const name = normalizeResolverDnsName(record.name);
-                        (childGlue[name] ||= []).push(record.data);
-                    }
-                }
+                childGlue = collectInBailiwickGlue(nsRecords, additionals, delegationZone);
                 lastDelegationZone = delegationZone;
                 // 委任先ゾーン内のグルーレコードを優先選択し、ホスト名解決による getARecord の循環参照を回避する。
                 // IPv4 (A) の glue を優先し、無い場合だけ IPv6 (AAAA) の glue を使う
@@ -681,6 +697,10 @@ async function getZoneApex(domain, options = {}) {
                     record.type === 'NS' && normalizeResolverDnsName(record.name) === normalizeResolverDnsName(zoneApex));
                 if (nsRecords.length === 0) continue;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
+                childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE &&
+                    Boolean(response.flags & dnsPacket.AUTHORITATIVE_ANSWER) &&
+                    !(response.flags & dnsPacket.TRUNCATED_RESPONSE);
+                childGlue = collectInBailiwickGlue(nsRecords, response.additionals, zoneApex);
                 currentNs = childNameservers[0];
                 break;
             } catch (error) { }
@@ -1206,7 +1226,7 @@ async function mapConcurrent(items, limit, callback) {
 
 async function getComparisonAddresses(name, options = {}) {
     const errors = [];
-    let addresses = [...new Set(options.glue?.[name] || [])];
+    let addresses = [...new Set(getGlueAddresses(options.glue, name))];
     if (net.isIP(name)) return { addresses: [name], errors };
     try {
         const resolveAddresses = options.resolveAddresses || resolveWithValidatingResolver;

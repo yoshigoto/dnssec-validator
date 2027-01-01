@@ -1211,6 +1211,26 @@ test('権威比較はアドレス取得失敗やNS上限を全台一致にしな
     assert.equal(truncated.consistent, false);
 });
 
+test('NS名がObjectの継承プロパティと衝突してもglue比較を継続する', async () => {
+    let queried;
+    const result = await compareAuthorityRecordSets('example.test', ['constructor'], 'DS', {
+        glue: {},
+        resolveAddresses: async name => {
+            assert.equal(name, 'constructor');
+            return ['192.0.2.1'];
+        },
+        queryDirectlyUDP: async (_zone, ip) => {
+            queried = ip;
+            return { rcode: 'NOERROR', answers: [{ name: 'example.test', type: 'DS', data: {
+                keyTag: 1234, algorithm: 8, digestType: 2, digest: Buffer.alloc(32, 1)
+            } }] };
+        }
+    });
+    assert.equal(queried, '192.0.2.1');
+    assert.equal(result.complete, true);
+    assert.equal(result.consistent, true);
+});
+
 test('親権威比較では保持した親glueと検証リゾルバーの全アドレスへ問い合わせる', async () => {
     const queried = [];
     const result = await compareAuthorityRecordSets('child.example.test', ['ns.parent.test'], 'DS', {
@@ -1357,14 +1377,14 @@ test('親子ゾーンの NS RRset を委任応答から個別に保持する', a
     const responses = [
         { rcode: 'NOERROR', authorities: [{ name: 'parent.test', type: 'NS', data: 'ns1.parent.test', ttl: 300 }],
             additionals: [{ name: 'ns1.parent.test', type: 'A', data: '192.0.2.2' }] },
-        { rcode: 'NOERROR', authorities: [{ name: 'child.parent.test', type: 'NS', data: 'ns1.child.test', ttl: 300 }, { name: 'child.parent.test', type: 'NS', data: 'ns2.child.test', ttl: 300 }],
-            additionals: [{ name: 'ns1.child.test', type: 'A', data: '192.0.2.3' }] },
+        { rcode: 'NOERROR', authorities: [{ name: 'child.parent.test', type: 'NS', data: 'ns1.child.parent.test', ttl: 300 }, { name: 'child.parent.test', type: 'NS', data: 'ns2.child.parent.test', ttl: 300 }],
+            additionals: [{ name: 'ns1.child.parent.test', type: 'A', data: '192.0.2.3' }] },
         {
             rcode: 'NOERROR',
             flags: dnsPacket.AUTHORITATIVE_ANSWER,
             answers: [{
                 name: 'child.parent.test', type: 'SOA',
-                data: { mname: 'ns1.child.test', rname: 'hostmaster.child.parent.test', serial: 1, refresh: 3600, retry: 600, expire: 86400, minimum: 300 }
+                data: { mname: 'ns1.child.parent.test', rname: 'hostmaster.child.parent.test', serial: 1, refresh: 3600, retry: 600, expire: 86400, minimum: 300 }
             }]
         }
     ];
@@ -1372,15 +1392,15 @@ test('親子ゾーンの NS RRset を委任応答から個別に保持する', a
         initialNameserver: '192.0.2.1',
         resolveHostnameIPv4Self: async hostname => ({
             'ns1.parent.test': '192.0.2.2',
-            'ns1.child.test': '192.0.2.3'
+            'ns1.child.parent.test': '192.0.2.3'
         })[hostname] || null,
         queryDirectlyUDP: async () => responses.shift()
     });
 
     assert.deepEqual(result.parentNameservers, ['ns1.parent.test']);
     assert.deepEqual(result.parentGlue, { 'ns1.parent.test': ['192.0.2.2'] });
-    assert.deepEqual(result.childNameservers, ['ns1.child.test', 'ns2.child.test']);
-    assert.deepEqual(result.childGlue, { 'ns1.child.test': ['192.0.2.3'] });
+    assert.deepEqual(result.childNameservers, ['ns1.child.parent.test', 'ns2.child.parent.test']);
+    assert.deepEqual(result.childGlue, { 'ns1.child.parent.test': ['192.0.2.3'] });
 });
 
 test('委任先のSOAが得られなくても委任点と親サーバーを保持する', async () => {
@@ -1513,9 +1533,14 @@ test('親サーバーが子ゾーンにも権威を持つ場合に親子のNSを
             }
             return {
                 rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
                 answers: [
                     { name: 'child.parent.test', type: 'NS', data: 'ns1.child.parent.test' },
                     { name: 'child.parent.test', type: 'NS', data: 'ns2.child.parent.test' }
+                ],
+                additionals: [
+                    { name: 'ns1.child.parent.test', type: 'A', data: '192.0.2.10' },
+                    { name: 'ns2.child.parent.test', type: 'AAAA', data: '2001:db8::2' }
                 ]
             };
         }
@@ -1530,6 +1555,11 @@ test('親サーバーが子ゾーンにも権威を持つ場合に親子のNSを
     assert.equal(result.parentNs, 'ns.parent.test');
     assert.deepEqual(result.parentNameservers, ['ns.parent.test']);
     assert.deepEqual(result.childNameservers, ['ns1.child.parent.test', 'ns2.child.parent.test']);
+    assert.deepEqual(result.childGlue, {
+        'ns1.child.parent.test': ['192.0.2.10'],
+        'ns2.child.parent.test': ['2001:db8::2']
+    });
+    assert.equal(result.childDelegationComplete, true);
 });
 
 test('GET / は UI を返し、セキュリティヘッダーを付ける', async () => {
