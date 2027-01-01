@@ -183,6 +183,8 @@ Content-Type: application/json
 
 `diagram.authorityChecks` には、親側の NS / DS と子側の NS / DNSKEY について、権威サーバー間の応答比較が含まれます。問い合わせに失敗したサーバーは、RRset の差分とは分けて記録します。`diagram.dsProposal` には、親の DS と子の CDS / CDNSKEY から算出した提案との差分が含まれます。各提案の状態は `match`、`different`、`delete`、`absent`、`error` のいずれかです。提案を取得できない場合は `null` になることがあります。
 
+CDNSKEY から DS 候補を算出するときは SHA-256 を使い、親 DS に SHA-384 がある場合は SHA-384 も比較します。SHA-1 は RFC 9904 で新しい委任 DS への使用が禁止されているため候補に含めません。公開された CDS は内容を変更せず比較し、SHA-1 が含まれる場合は注意を表示します。
+
 入力不備は HTTP `400`、レート制限超過または同じクライアントからの同時検証数超過は `429`、サーバー全体の同時実行数超過は `503`、予期しないサーバーエラーは `500` です。`429` と `503` には `Retry-After` ヘッダーが付きます。`500` の詳細はレスポンスに含めず、サーバーログに記録します。検証が25秒を超えるとタイムアウト結果を返し、それ以降の DNS 問い合わせを中断します。
 
 1 回の検証につき DNS メッセージの送信は最大 1000 回です。ゾーン探索、権威サーバー比較、DS / DNSKEY / 署名対象レコード取得、入れ子の NS 自己解決で `dns-self-resolver` の同じ `queryBudget` を共有し、EDNS / 0x20 再送と TCP フォールバックも数えます。キャッシュ利用と同一検証内で合流した問い合わせの重複は数えません。1001 回目の送信は拒否し、API は HTTP `200` で `success: false`、`error: 'QUERY_LIMIT_EXCEEDED'`、`queryLimitExceeded: true`、`status: 'indeterminate'` を返して、不完全な検証を Secure / Insecure / Bogus と判定しません。バイト数や OS による TCP 再送を制限するものではなく、既存の25秒・同時実行数・探索量・暗号処理量の制限は維持します。
@@ -203,6 +205,8 @@ Content-Type: application/json
 - ECDSA: ECDSAP256SHA256、ECDSAP384SHA384
 - EdDSA: ED25519、ED448
 - ML-DSA: ML-DSA-44、MTL-ML-DSA-44 (algorithm 19)
+
+RFC 9904 では RSASHA1、RSASHA1-NSEC3-SHA1、RSASHA512 は署名用途で非推奨ですが、検証用途では推奨され、検証実装は必須です。そのため本ツールはこれらの署名を引き続き検証し、画面では署名利用と検証利用の推奨を分けて表示します。
 
 ネームサーバーの IP アドレスは `dns-self-resolver` の TTL 付きプロセス内キャッシュに保存されます。DNS 応答キャッシュとレート制限の記録は、期限切れのものを定期的に削除します。DNS 応答キャッシュのエントリ数の上限（20,000 件）は `dns-self-resolver` の `createDnsResponseCache` で指定しています。API のレート制限は接続元 IP アドレスあたり1分60回で、IPv6 は `/64` 単位で集計します。カウントは最初のリクエストから60秒後にリセットされます。リバースプロキシ経由では、プロキシが付与した `X-Forwarded-For` の IP アドレスを使います。
 

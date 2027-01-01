@@ -1067,9 +1067,8 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
             } else if (type === 'cds') {
                 result[type] = compareProposedDs(proposals, result.parentDs);
             } else {
-                const digestTypes = [...new Set(result.parentDs.map(record => record.digestType).filter(digestType => [1, 2, 4].includes(digestType)))];
-                if (digestTypes.length === 0) digestTypes.push(2);
-                const hashes = { 1: 'sha1', 2: 'sha256', 4: 'sha384' };
+                const digestTypes = [2, ...new Set(result.parentDs.map(record => record.digestType).filter(digestType => digestType === 4))];
+                const hashes = { 2: 'sha256', 4: 'sha384' };
                 const dsRecords = proposals.flatMap(key => digestTypes.map(digestType => ({
                     keyTag: calculateKeyTag(key.algorithm, buildDnskeyFullRdata(key)),
                     algorithm: key.algorithm,
@@ -1090,6 +1089,9 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
         result.notes.push('CDSとCDNSKEYの提案が異なる可能性があります。両方の内容を確認してください。');
     }
     if (result.cds?.status === 'absent' && result.cdnskey?.status === 'absent') result.notes.push('子ゾーンからのDS変更提案はありません。');
+    if (result.parentDs.some(record => record.digestType === 1) || result.cds?.proposed?.some(record => record.digestType === 1)) {
+        result.notes.push('RFC 9904 では SHA-1 を新しい委任 DS に使用できません。CDNSKEY 由来の候補には含めず、CDS に含まれる場合は公開内容として表示しています。');
+    }
     if (result.parentDs.some(record => ![1, 2, 4].includes(record.digestType)) && result.cdnskey?.status !== 'absent') {
         result.notes.push('親DSに未対応のDigest Typeがあり、CDNSKEYからの比較には含めていません。');
     }
@@ -1427,7 +1429,7 @@ function calculateKeyTag(algorithm, fullRdata) {
 // --- メインの検証関数 (RSASHA256完全対応版) ---
 function verifyDnskeyWithDs(domain, dnskeyData, dsRecord) {
     const dnskeyAlgos = {
-        1: 'RSAMD5 (非推奨)', 5: 'RSASHA1 (非推奨)', 7: 'RSASHA1-NSEC3-SHA1 (非推奨)',
+        1: 'RSAMD5 (非推奨)', 5: 'RSASHA1 (署名用途で非推奨)', 7: 'RSASHA1-NSEC3-SHA1 (署名用途で非推奨)',
         8: 'RSASHA256', 10: 'RSASHA512', 13: 'ECDSAP256SHA256', 14: 'ECDSAP384SHA384',
         15: 'ED25519', 16: 'ED448', 18: 'ML-DSA-44'
     };
