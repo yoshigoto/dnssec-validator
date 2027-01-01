@@ -1074,10 +1074,13 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
                 if (raw[2] !== 3) throw new Error('CDNSKEYのProtocolが3ではありません');
                 return { flags: raw.readUInt16BE(0), protocol: raw[2], algorithm: raw[3], key: raw.subarray(4) };
             });
-            const deletion = proposals.length === 1 && (type === 'cds'
-                ? proposals[0].keyTag === 0 && proposals[0].algorithm === 0 && proposals[0].digestType === 0 && proposals[0].digest === '00'
-                : proposals[0].flags === 0 && proposals[0].algorithm === 0 && proposals[0].key.length === 1 && proposals[0].key[0] === 0);
-            if (deletion) {
+            const isDeletion = proposal => type === 'cds'
+                ? proposal.keyTag === 0 && proposal.algorithm === 0 && proposal.digestType === 0 && proposal.digest === '00'
+                : proposal.flags === 0 && proposal.algorithm === 0 && proposal.key.length === 1 && proposal.key[0] === 0;
+            const deletionCount = proposals.filter(isDeletion).length;
+            if (deletionCount && proposals.length !== 1) {
+                result[type] = { status: 'invalid', error: '削除要求と他のレコードが混在しています' };
+            } else if (deletionCount) {
                 result[type] = { status: 'delete', proposed: [], toAdd: [], toRemove: result.parentDs };
             } else if (type === 'cds') {
                 result[type] = compareProposedDs(proposals, result.parentDs);
@@ -1184,13 +1187,15 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
         if (responses.some(response => !response || response.status === 'error')) {
             result.errors.push(`${type.toUpperCase()}: 一部の応答を取得できませんでした。`);
         }
-        const fingerprints = new Set(responses.filter(response => response && response.status !== 'error')
+        if (responses.some(response => response?.status === 'invalid')) different = true;
+        const fingerprints = new Set(responses.filter(response => response && !['error', 'invalid'].includes(response.status))
             .map(response => JSON.stringify([response.status === 'delete' ? 'delete' : response.proposed?.length ? 'update' : 'absent',
                 (response.proposed || []).map(record => JSON.stringify(record)).sort()])));
         if (fingerprints.size > 1) different = true;
     }
     result.crossTypeDifferent = result.servers.some(({ cds, cdnskey }) => {
-        if (!cds || !cdnskey || ['error', 'delete'].includes(cds.status) || ['error', 'delete'].includes(cdnskey.status)) return false;
+        if (!cds || !cdnskey || ['error', 'invalid'].includes(cds.status) || ['error', 'invalid'].includes(cdnskey.status)) return false;
+        if (cds.status === 'delete' || cdnskey.status === 'delete') return cds.status !== cdnskey.status;
         const keys = response => [...new Set((response.proposed || [])
             .filter(record => record.digestType === 2)
             .map(record => JSON.stringify(record)))].sort();

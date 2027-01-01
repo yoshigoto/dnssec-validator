@@ -78,6 +78,7 @@ function translate(value) {
         ['提案なし', 'No proposal'],
         ['親のDS RRset全体の削除要求', 'Request to delete the entire parent DS RRset'],
         ['取得・解析失敗', 'Retrieval/parsing failed'],
+        ['不正な提案', 'Invalid proposal'],
         ['子の提案のみ', 'Proposed by child only'],
         ['親の登録のみ', 'Registered with parent only'],
         ['CDS/CDNSKEY の権威サーバー間診断', 'CDS/CDNSKEY authoritative server diagnosis'],
@@ -304,7 +305,7 @@ function renderDsProposal(diagnosis) {
     addLine('親に登録されたDS: ' + (diagnosis.parentDs.length ? diagnosis.parentDs.map(formatDs).join('、') : diagnosis.cds ? 'なし' : '未確認'));
     for (const [label, comparison] of [['CDS', diagnosis.cds], ['CDNSKEYから算出したDS', diagnosis.cdnskey]]) {
         if (!comparison) continue;
-        const status = { match: '親DSと一致', different: '親DSと差分あり', absent: '提案なし', delete: '親のDS RRset全体の削除要求', error: '取得・解析失敗' };
+        const status = { match: '親DSと一致', different: '親DSと差分あり', absent: '提案なし', delete: '親のDS RRset全体の削除要求', invalid: '不正な提案', error: '取得・解析失敗' };
         addLine(label + ': ' + status[comparison.status] + (comparison.error ? ' (' + comparison.error + ')' : ''));
         if (comparison.status === 'different') {
             for (const record of comparison.toAdd) addLine('  子の提案のみ: ' + formatDs(record));

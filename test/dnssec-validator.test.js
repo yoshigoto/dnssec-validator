@@ -973,8 +973,8 @@ test('提案なし・削除シグナル・問い合わせ失敗を区別する',
             ]
         })
     });
-    assert.notEqual(mixed.cds.status, 'delete');
-    assert.notEqual(mixed.cdnskey.status, 'delete');
+    assert.equal(mixed.cds.status, 'invalid');
+    assert.equal(mixed.cdnskey.status, 'invalid');
     const failed = await diagnoseDsProposals(domain, parent, '192.0.2.1', {
         queryDirectlyUDP: async (name, ip, cache, type) => type === 'CDS' ? { error: 'TIMEOUT' } : { rcode: 'SERVFAIL' }
     });
@@ -984,6 +984,29 @@ test('提案なし・削除シグナル・問い合わせ失敗を区別する',
         queryDirectlyUDP: async () => { throw new Error('問い合わせてはいけません'); }
     });
     assert.equal(unknownParent.cds, null);
+});
+
+test('削除要求と不在・更新・他レコードの混在を不一致と判定する', async () => {
+    const name = 'example.test';
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey(name, key);
+    const parent = { rcode: 'NOERROR', resourceRecords: [{ name, data: ds }] };
+    const delegation = { complete: true, nameservers: ['ns.example.test'] };
+    const cds = Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest]);
+    const deletes = { CDS: Buffer.alloc(5), CDNSKEY: Buffer.from([0, 0, 3, 0, 0]) };
+    const updates = { CDS: cds, CDNSKEY: buildDnskeyFullRdata(key) };
+    const run = async makeRecords => diagnoseProposalConsistency(name, parent, delegation, {
+        resolveAddresses: async () => ['192.0.2.1', '192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+            answers: makeRecords(ip, type).map(data => ({ name: domain, type, data }))
+        })
+    });
+    assert.equal((await run((ip, type) => [deletes[type]])).status, 'consistent');
+    assert.equal((await run((ip, type) => ip.endsWith('.1') ? [deletes[type]] : [])).status, 'inconsistent');
+    assert.equal((await run((ip, type) => ip.endsWith('.1') ? [deletes[type]] : [updates[type]])).status, 'inconsistent');
+    assert.equal((await run((ip, type) => type === 'CDS' ? [deletes[type]] : [])).status, 'inconsistent');
+    assert.equal((await run((ip, type) => [deletes[type], updates[type]])).status, 'inconsistent');
 });
 
 test('CDSとCDNSKEYの順序が異なっても提案の不一致としない', async () => {
