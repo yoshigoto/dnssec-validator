@@ -79,15 +79,16 @@ function makeDnskeyData() {
     return { flags: 257, algorithm: 8, key: Buffer.from('test-public-key') };
 }
 
-function makeDsForDnskey(domain, dnskeyData) {
+function makeDsForDnskey(domain, dnskeyData, digestType = 2) {
     const fullRdata = buildDnskeyFullRdata(dnskeyData);
-    const digest = crypto.createHash('sha256')
+    const hashAlgorithm = { 1: 'sha1', 2: 'sha256', 4: 'sha384' }[digestType];
+    const digest = crypto.createHash(hashAlgorithm)
         .update(Buffer.concat([encodeDomainNameCanonical(domain), fullRdata]))
         .digest();
     return {
         keyTag: calculateKeyTag(dnskeyData.algorithm, fullRdata),
         algorithm: dnskeyData.algorithm,
-        digestType: 2,
+        digestType,
         digest
     };
 }
@@ -908,6 +909,41 @@ test('CDS/CDNSKEYの提案と親DSの差分を検出する', async () => {
     assert.equal(changed.cdnskey.status, 'different');
     assert.equal(changed.cds.toAdd.length, 1);
     assert.equal(changed.cds.toRemove.length, 1);
+});
+
+test('CDNSKEY由来の候補はSHA-1を避け、公開されたSHA-1 CDSは警告付きで比較する', async () => {
+    const domain = 'example.test';
+    const key = makeDnskeyData();
+    const sha1Ds = makeDsForDnskey(domain, key, 1);
+    const sha384Ds = makeDsForDnskey(domain, key, 4);
+    const cdnskey = buildDnskeyFullRdata(key);
+    const queryDirectlyUDP = async (name, ip, cache, type) => ({
+        rcode: 'NOERROR',
+        answers: [{ name, type, data: type === 'CDS'
+            ? Buffer.concat([Buffer.from([sha1Ds.keyTag >> 8, sha1Ds.keyTag & 255, sha1Ds.algorithm, sha1Ds.digestType]), sha1Ds.digest])
+            : cdnskey }]
+    });
+
+    const sha1OnlyParent = { rcode: 'NOERROR', resourceRecords: [{ name: domain, type: 'DS', data: sha1Ds }] };
+    const sha1OnlyResult = await diagnoseDsProposals(domain, sha1OnlyParent, '192.0.2.1', { queryDirectlyUDP });
+    assert.equal(sha1OnlyResult.cds.status, 'match');
+    assert.equal(sha1OnlyResult.cds.proposed[0].digestType, 1);
+    assert.equal(sha1OnlyResult.cdnskey.status, 'different');
+    assert.deepEqual(sha1OnlyResult.cdnskey.digestTypes, [2]);
+    assert.deepEqual(sha1OnlyResult.cdnskey.toAdd.map(record => record.digestType), [2]);
+    assert.deepEqual(sha1OnlyResult.cdnskey.toRemove.map(record => record.digestType), [1]);
+    assert.ok(sha1OnlyResult.notes.some(note => note.includes('RFC 9904') && note.includes('SHA-1')));
+
+    const mixedParent = {
+        rcode: 'NOERROR',
+        resourceRecords: [
+            { name: domain, type: 'DS', data: sha1Ds },
+            { name: domain, type: 'DS', data: sha384Ds }
+        ]
+    };
+    const mixedResult = await diagnoseDsProposals(domain, mixedParent, '192.0.2.1', { queryDirectlyUDP });
+    assert.deepEqual(mixedResult.cdnskey.digestTypes, [2, 4]);
+    assert.deepEqual(mixedResult.cdnskey.proposed.map(record => record.digestType), [2, 4]);
 });
 
 test('提案なし・削除シグナル・問い合わせ失敗を区別する', async () => {

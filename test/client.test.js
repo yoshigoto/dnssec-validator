@@ -435,6 +435,17 @@ test('権威サーバーの一致・差分・未確認と応答失敗、CDS/CDNS
     }
 });
 
+test('アルゴリズム推奨は署名用途と検証用途を分けて表示する', async t => {
+    const result = makeResult();
+    result.diagram.child.aRecordValidation.signatures[0].algorithm = 10;
+    const ui = createUi(t, { respond: () => jsonResponse(result) });
+    await ui.submit();
+
+    const text = ui.element('childARecordValidation').textContent;
+    assert.match(text, /RSASHA512/);
+    assert.match(text, /署名用途: 非推奨 \/ 検証用途: 推奨 \(実装必須\)/);
+});
+
 test('API由来の文字列はHTMLにせず、制御文字と表示長を制限する', async t => {
     const payload = '<img src=x onerror="window.injected=true">';
     const result = makeResult('bogus');
