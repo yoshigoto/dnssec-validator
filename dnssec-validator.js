@@ -82,6 +82,8 @@ const MIN_MTL_FULL_SIGNATURE_LENGTH = MTL_CONDENSED_HEADER_LENGTH + MTL_SIGNED_L
 const MAX_NAMESERVERS_PER_ZONE = 16; // 比較・解決の対象とする NS 名の上限 (大量 NS による増幅対策)
 const MAX_PARENT_DS_QUERY_SERVERS = 4;
 const MAX_ADDRESSES_PER_NAMESERVER = 32;
+// IANA DS Digest Algorithms: Implement for DNSSEC Delegation = MUST (RFC 9904).
+const CONSISTENCY_DIGEST_TYPES = new Set([2]);
 
 function getIPv6Hextets(address) {
     const [head, tail] = address.split('%')[0].split('::');
@@ -1100,10 +1102,12 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
             result[type] = { status: 'error', error: error.message };
         }
     }
-    const cdsProposal = result.cds?.proposed?.map(record => JSON.stringify(record)).sort();
-    const cdnskeyProposal = result.cdnskey?.proposed?.map(record => JSON.stringify(record)).sort();
+    const requiredDigests = proposal => proposal?.proposed?.filter(record => CONSISTENCY_DIGEST_TYPES.has(record.digestType))
+        .map(record => JSON.stringify(record)).sort();
+    const cdsProposal = requiredDigests(result.cds);
+    const cdnskeyProposal = requiredDigests(result.cdnskey);
     if (['match', 'different', 'delete'].includes(result.cds?.status) && ['match', 'different', 'delete'].includes(result.cdnskey?.status) &&
-        (result.cds.status !== result.cdnskey.status || JSON.stringify(cdsProposal) !== JSON.stringify(cdnskeyProposal))) {
+        ((result.cds.status === 'delete') !== (result.cdnskey.status === 'delete') || JSON.stringify(cdsProposal) !== JSON.stringify(cdnskeyProposal))) {
         result.notes.push('CDSとCDNSKEYの提案が異なる可能性があります。両方の内容を確認してください。');
     }
     if (result.cds?.status === 'absent' && result.cdnskey?.status === 'absent') result.notes.push('子ゾーンからのDS変更提案はありません。');
@@ -1189,19 +1193,24 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
         }
         if (responses.some(response => response?.status === 'invalid')) different = true;
         const fingerprints = new Set(responses.filter(response => response && !['error', 'invalid'].includes(response.status))
-            .map(response => JSON.stringify([response.status === 'delete' ? 'delete' : response.proposed?.length ? 'update' : 'absent',
-                (response.proposed || []).map(record => JSON.stringify(record)).sort()])));
+            .map(response => {
+                const records = (response.proposed || []).filter(record => CONSISTENCY_DIGEST_TYPES.has(record.digestType));
+                return JSON.stringify([response.status === 'delete' ? 'delete' : records.length ? 'update' : 'absent',
+                    [...new Set(records.map(record => JSON.stringify(record)))].sort()]);
+            }));
         if (fingerprints.size > 1) different = true;
     }
     result.crossTypeDifferent = result.servers.some(({ cds, cdnskey }) => {
         if (!cds || !cdnskey || ['error', 'invalid'].includes(cds.status) || ['error', 'invalid'].includes(cdnskey.status)) return false;
         if (cds.status === 'delete' || cdnskey.status === 'delete') return cds.status !== cdnskey.status;
         const keys = response => [...new Set((response.proposed || [])
-            .filter(record => record.digestType === 2)
+            .filter(record => CONSISTENCY_DIGEST_TYPES.has(record.digestType))
             .map(record => JSON.stringify(record)))].sort();
         return JSON.stringify(keys(cds)) !== JSON.stringify(keys(cdnskey));
     });
     if (result.crossTypeDifferent) different = true;
+    result.ignoredDigestTypes = [...new Set(result.servers.flatMap(server => (server.cds?.proposed || [])
+        .map(record => record.digestType).filter(type => !CONSISTENCY_DIGEST_TYPES.has(type))))].sort((a, b) => a - b);
     result.status = different ? 'inconsistent' : result.errors.length || !result.servers.length ? 'incomplete' : 'consistent';
     return result;
 }

@@ -1078,6 +1078,29 @@ test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未
     assert.equal(unresolved.status, 'incomplete');
 });
 
+test('必須でない CDS ダイジェストの差分は整合性判定に使わない', async () => {
+    const name = 'example.test';
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey(name, key);
+    const optional = makeDsForDnskey(name, key, 4);
+    const wire = data => Buffer.concat([Buffer.from([data.keyTag >> 8, data.keyTag & 255, data.algorithm, data.digestType]), data.digest]);
+    const parent = { rcode: 'NOERROR', resourceRecords: [{ name, data: ds }, { name, data: optional }] };
+    const result = await diagnoseProposalConsistency(name, parent, {
+        complete: true, nameservers: ['ns.example.test']
+    }, {
+        resolveAddresses: async () => ['192.0.2.1', '192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+            answers: (type === 'CDNSKEY' ? [buildDnskeyFullRdata(key)] :
+                ip.endsWith('.1') ? [wire(ds), wire(optional)] : [wire(ds)])
+                .map(data => ({ name: domain, type, data }))
+        })
+    });
+    assert.equal(result.status, 'consistent');
+    assert.equal(result.crossTypeDifferent, false);
+    assert.deepEqual(result.ignoredDigestTypes, [4]);
+});
+
 test('権威サーバー間のNS RRsetを順序に依存せず比較する', async () => {
     const result = await compareAuthorityRecordSets('child.example.test', ['ns1.test', 'ns2.test'], 'NS', {
         resolveHostnameIPv4Self: async hostname => hostname === 'ns1.test' ? '192.0.2.1' : '192.0.2.2',
