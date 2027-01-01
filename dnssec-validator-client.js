@@ -312,17 +312,17 @@ function renderDsProposal(diagnosis) {
             for (const record of comparison.toAdd) addLine('  子の提案のみ: ' + formatDs(record));
             for (const record of comparison.toRemove) addLine('  親の登録のみ: ' + formatDs(record));
         }
-        if (diagnosis.consistency) {
-            const consistency = diagnosis.consistency;
-            const status = { consistent: '応答が一致', inconsistent: '応答が不一致', incomplete: '確認が不完全' };
-            addLine('CDS/CDNSKEY の権威サーバー間診断: ' + status[consistency.status]);
-            if (consistency.crossTypeDifferent) addLine('CDS と CDNSKEY が示す鍵に差分あり');
-            if (consistency.ignoredDigestTypes?.length) addLine('整合性判定から除外した CDS digest type: ' + consistency.ignoredDigestTypes.join(', '));
-            for (const server of consistency.servers || []) {
-                addLine(`${server.name} (${server.ip}): CDS ${server.cds?.status || 'error'} / CDNSKEY ${server.cdnskey?.status || 'error'}`);
-            }
-            for (const error of consistency.errors || []) addLine(error);
+    }
+    if (diagnosis.consistency) {
+        const consistency = diagnosis.consistency;
+        const status = { consistent: '応答が一致', inconsistent: '応答が不一致', incomplete: '確認が不完全' };
+        addLine('CDS/CDNSKEY の権威サーバー間診断: ' + status[consistency.status]);
+        if (consistency.crossTypeDifferent) addLine('CDS と CDNSKEY が示す鍵に差分あり');
+        if (consistency.ignoredDigestTypes?.length) addLine('整合性判定から除外した CDS digest type: ' + consistency.ignoredDigestTypes.join(', '));
+        for (const server of consistency.servers || []) {
+            addLine(`${server.name} (${server.ip}): CDS ${server.cds?.status || 'error'} / CDNSKEY ${server.cdnskey?.status || 'error'}`);
         }
+        for (const error of consistency.errors || []) addLine(error);
     }
     for (const note of diagnosis.notes || []) addLine(note);
 }

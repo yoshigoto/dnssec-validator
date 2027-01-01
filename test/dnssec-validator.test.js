@@ -1202,6 +1202,23 @@ test('権威比較はアドレス取得失敗やNS上限を全台一致にしな
     assert.equal(truncated.consistent, false);
 });
 
+test('親権威比較では保持した親glueと検証リゾルバーの全アドレスへ問い合わせる', async () => {
+    const queried = [];
+    const result = await compareAuthorityRecordSets('child.example.test', ['ns.parent.test'], 'DS', {
+        glue: { 'ns.parent.test': ['192.0.2.1'] },
+        resolveAddresses: async () => ['192.0.2.2'],
+        queryDirectlyUDP: async (name, ip) => {
+            queried.push(ip);
+            return { rcode: 'NOERROR', answers: [{ name, type: 'DS', data: {
+                keyTag: 1234, algorithm: 8, digestType: 2, digest: Buffer.alloc(32, 1)
+            } }] };
+        }
+    });
+    assert.deepEqual(queried.sort(), ['192.0.2.1', '192.0.2.2']);
+    assert.equal(result.complete, true);
+    assert.equal(result.consistent, true);
+});
+
 test('同一NSの別アドレス間の差分とDNSエラーを検出する', async () => {
     const result = await compareAuthorityRecordSets('example.test', ['ns.example.test'], 'DS', {
         resolveAddresses: async () => ['192.0.2.1', '192.0.2.2', '2001:db8::1'],
@@ -1301,8 +1318,10 @@ test('委任先が同じ IP アドレスの場合も親子同居として探索�
 
 test('親子ゾーンの NS RRset を委任応答から個別に保持する', async () => {
     const responses = [
-        { rcode: 'NOERROR', authorities: [{ name: 'parent.test', type: 'NS', data: 'ns1.parent.test', ttl: 300 }] },
-        { rcode: 'NOERROR', authorities: [{ name: 'child.parent.test', type: 'NS', data: 'ns1.child.test', ttl: 300 }, { name: 'child.parent.test', type: 'NS', data: 'ns2.child.test', ttl: 300 }] },
+        { rcode: 'NOERROR', authorities: [{ name: 'parent.test', type: 'NS', data: 'ns1.parent.test', ttl: 300 }],
+            additionals: [{ name: 'ns1.parent.test', type: 'A', data: '192.0.2.2' }] },
+        { rcode: 'NOERROR', authorities: [{ name: 'child.parent.test', type: 'NS', data: 'ns1.child.test', ttl: 300 }, { name: 'child.parent.test', type: 'NS', data: 'ns2.child.test', ttl: 300 }],
+            additionals: [{ name: 'ns1.child.test', type: 'A', data: '192.0.2.3' }] },
         {
             rcode: 'NOERROR',
             flags: dnsPacket.AUTHORITATIVE_ANSWER,
@@ -1322,7 +1341,9 @@ test('親子ゾーンの NS RRset を委任応答から個別に保持する', a
     });
 
     assert.deepEqual(result.parentNameservers, ['ns1.parent.test']);
+    assert.deepEqual(result.parentGlue, { 'ns1.parent.test': ['192.0.2.2'] });
     assert.deepEqual(result.childNameservers, ['ns1.child.test', 'ns2.child.test']);
+    assert.deepEqual(result.childGlue, { 'ns1.child.test': ['192.0.2.3'] });
 });
 
 test('委任先のSOAが得られなくても委任点と親サーバーを保持する', async () => {
@@ -1356,6 +1377,43 @@ test('委任先のSOAが得られなくても委任点と親サーバーを保�
         assert.ok(result.discoveryError, failure);
         if (failure === 'referral') assert.equal(queries, 3);
     }
+});
+
+test('子SOA探索失敗でも残った委任NSに対して提案整合性診断を行う', async () => {
+    let observed;
+    await withValidationDependencies({
+        getZoneApex: async () => ({
+            zoneApex: 'unsigned.example.test',
+            parentNs: 'ns.example.test',
+            parentNameservers: ['ns.example.test'],
+            parentDelegationComplete: true,
+            parentGlue: {},
+            currentNs: 'ns1.unsigned.example.test',
+            childNameservers: ['ns1.unsigned.example.test', 'ns2.unsigned.example.test'],
+            childGlue: { 'ns1.unsigned.example.test': ['192.0.2.10'], 'ns2.unsigned.example.test': ['192.0.2.11'] },
+            childDelegationComplete: true,
+            discoveryError: 'child SOA unavailable'
+        }),
+        getARecord: async () => '192.0.2.1',
+        getResourceRecord: async (_zone, _ip, type) => {
+            assert.equal(type, 'DS');
+            return { rcode: 'NOERROR', resourceRecords: [], denialRecords: [], denialRrsigRecords: [] };
+        },
+        diagnoseProposalConsistency: async (_zone, _parent, delegation) => {
+            observed = delegation;
+            return { status: 'consistent', servers: [], errors: [] };
+        }
+    }, async server => {
+        const response = await postValidate(server, 'unsigned.example.test', '198.51.100.70');
+        const body = JSON.parse(response.body);
+        assert.equal(response.statusCode, 200);
+        assert.equal(body.diagram.dsProposal.consistency.status, 'consistent');
+        assert.deepEqual(observed, {
+            nameservers: ['ns1.unsigned.example.test', 'ns2.unsigned.example.test'],
+            glue: { 'ns1.unsigned.example.test': ['192.0.2.10'], 'ns2.unsigned.example.test': ['192.0.2.11'] },
+            complete: true
+        });
+    });
 });
 
 test('委任応答もSOAもない場合はゾーン頂点を推測しない', async () => {

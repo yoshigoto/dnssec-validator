@@ -436,6 +436,20 @@ test('権威サーバーの一致・差分・未確認と応答失敗、CDS/CDNS
     for (const text of ['親DSと差分あり', '子の提案のみ', '親の登録のみ', '取得・解析失敗 (SERVFAIL)', '自動変更しません', 'MTL-ML-DSA-44', '確認が不完全', 'address lookup failed', 'ns.example.test (192.0.2.53)']) {
         assert.ok(proposal.textContent.includes(text), text);
     }
+    assert.equal((proposal.textContent.match(/CDS\/CDNSKEY の権威サーバー間診断/g) || []).length, 1);
+});
+
+test('単一サーバーの提案が両方取得できなくても整合性診断を1回表示する', async t => {
+    const result = makeResult();
+    result.diagram.dsProposal = {
+        parentDs: [], cds: null, cdnskey: null, notes: [],
+        consistency: { status: 'incomplete', errors: ['address lookup failed'], servers: [] }
+    };
+    const ui = createUi(t, { respond: () => jsonResponse(result) });
+    await ui.submit();
+    const content = ui.element('dsProposalContent').textContent;
+    assert.equal((content.match(/CDS\/CDNSKEY の権威サーバー間診断/g) || []).length, 1);
+    assert.match(content, /address lookup failed/);
 });
 
 test('アルゴリズム推奨は署名用途と検証用途を分けて表示する', async t => {

@@ -444,6 +444,7 @@ async function getZoneApex(domain, options = {}) {
     let currentNs = options.initialNameserver || ROOT_NAMESERVER;
     let parentNs = '';
     let parentNameservers = [];
+    let parentGlue = {};
     let parentDelegationComplete = false;
     let childNameservers = [];
     let childGlue = {};
@@ -572,6 +573,7 @@ async function getZoneApex(domain, options = {}) {
                 }
                 parentNameservers = childNameservers;
                 parentDelegationComplete = childDelegationComplete;
+                parentGlue = childGlue;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
                 childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE;
                 childGlue = {};
@@ -652,6 +654,7 @@ async function getZoneApex(domain, options = {}) {
     if (zoneApex && childNameservers.length > 0 && lastDelegationZone !== normalizeResolverDnsName(zoneApex)) {
         parentNameservers = childNameservers;
         parentDelegationComplete = childDelegationComplete;
+        parentGlue = childGlue;
         parentNs = parentNameservers[0];
         childNameservers = [];
         childGlue = {};
@@ -671,7 +674,7 @@ async function getZoneApex(domain, options = {}) {
         }
     }
 
-    return { currentNs: currentNs, parentNs: parentNs, parentNameservers, parentDelegationComplete, childNameservers, childGlue, childDelegationComplete, zoneApex: zoneApex, rcode: rcode, hasCnameOrDname: hasCnameOrDname, discoveryError };
+    return { currentNs: currentNs, parentNs: parentNs, parentNameservers, parentGlue, parentDelegationComplete, childNameservers, childGlue, childDelegationComplete, zoneApex: zoneApex, rcode: rcode, hasCnameOrDname: hasCnameOrDname, discoveryError };
 }
 
 // --- ヘルパー関数: RRSIG 署名の有効期限チェック ---
@@ -2162,7 +2165,7 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
             if (!addressLookups.has(name)) addressLookups.set(name, resolveWithValidatingResolver(name));
             return addressLookups.get(name);
         };
-        const parentComparisonOptions = { dnsResponseCache: dnssecResponseCache, resolveAddresses, nameserversComplete: zoneApexInfo.parentDelegationComplete === true };
+        const parentComparisonOptions = { dnsResponseCache: dnssecResponseCache, resolveAddresses, nameserversComplete: zoneApexInfo.parentDelegationComplete === true, glue: zoneApexInfo.parentGlue };
         const childComparisonOptions = { dnsResponseCache: dnssecResponseCache, resolveAddresses, nameserversComplete: zoneApexInfo.childDelegationComplete === true, glue: zoneApexInfo.childGlue };
         const [parentNsComparison, parentDsComparison, childNsComparison, childDnskeyComparison] = await Promise.all([
             compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'NS', parentComparisonOptions),
@@ -2208,6 +2211,10 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
             } catch (err) {
                 diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: [`子ゾーンの提案を取得できませんでした: ${err.message}`] };
             }
+        } else {
+            diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: ['親側DSを取得できないため、提案との差分は判定できません。'] };
+        }
+        if (parentDsInfo) {
             try {
                 const diagnoseConsistency = validationDependencies.diagnoseProposalConsistency || diagnoseProposalConsistency;
                 diagram.dsProposal.consistency = await diagnoseConsistency(zoneApexInfo.zoneApex, parentDsInfo, {
@@ -2218,8 +2225,6 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
             } catch (err) {
                 diagram.dsProposal.consistency = { status: 'incomplete', servers: [], errors: [err.message] };
             }
-        } else {
-            diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: ['親側DSを取得できないため、提案との差分は判定できません。'] };
         }
         
         if (!parentDsInfo || parentDsInfo.resourceRecords.length === 0) {
