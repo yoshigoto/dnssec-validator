@@ -72,6 +72,12 @@ function leafHash(message, index) {
     ]), { dkLen: 16, personalization: Buffer.from('MTLLEAF') }));
 }
 
+function hashNode(left, right, leftHash, rightHash) {
+    return Buffer.from(cshake128(Buffer.concat([
+        sid, uint64(left), uint64(right), leftHash, rightHash
+    ]), { dkLen: 16, personalization: Buffer.from('MTLINT') }));
+}
+
 function makeCondensed(message, leafIndex, rungLeft, rungRight, siblingHashes) {
     const header = Buffer.alloc(76 + siblingHashes.length * 16);
     sid.copy(header, 2);
@@ -168,9 +174,6 @@ test('MTL-ML-DSA-44 verifies a condensed signature using a deduplicated ladder i
 test('MTL-ML-DSA-44 verifies a two-level path to a later rung and rejects altered or truncated proofs', () => {
     const messages = Array.from({ length: 14 }, (_, index) => Buffer.from(`rrset-${index}`));
     const leaves = messages.map((message, index) => leafHash(message, index));
-    const hashNode = (left, right, leftHash, rightHash) => Buffer.from(cshake128(Buffer.concat([
-        sid, uint64(left), uint64(right), leftHash, rightHash
-    ]), { dkLen: 16, personalization: Buffer.from('MTLINT') }));
     const rung8To9 = hashNode(8, 9, leaves[8], leaves[9]);
     const rung10To11 = hashNode(10, 11, leaves[10], leaves[11]);
     const targetRungHash = hashNode(8, 11, rung8To9, rung10To11);
@@ -194,6 +197,50 @@ test('MTL-ML-DSA-44 verifies a two-level path to a later rung and rejects altere
     const truncatedLaterRung = Buffer.from(signature);
     truncatedLaterRung.writeUInt16BE(4, condensed.length + 34);
     assert.equal(verify(truncatedLaterRung).verified, false);
+});
+
+test('MTL-ML-DSA-44 verifies unaligned perfect rungs with full and shared ladders', () => {
+    for (const left of [1n, (1n << 64n) - 5n]) {
+        const messages = Array.from({ length: 4 }, (_, index) => Buffer.from(`unaligned-${left}-${index}`));
+        const leaves = messages.map((message, index) => leafHash(message, left + BigInt(index)));
+        const firstPair = hashNode(left, left + 1n, leaves[0], leaves[1]);
+        const secondPair = hashNode(left + 2n, left + 3n, leaves[2], leaves[3]);
+        const root = hashNode(left, left + 3n, firstPair, secondPair);
+        const ladder = makeLadder([{ left, right: left + 3n, hash: root }]);
+        const paths = [
+            [leaves[1], secondPair],
+            [leaves[0], secondPair],
+            [leaves[3], firstPair],
+            [leaves[2], firstPair]
+        ];
+        const signatures = paths.map((path, index) => makeRrsigSignature(
+            messages[index], left + BigInt(index), left, left + 3n, path, ladder
+        ));
+
+        for (let index = 0; index < signatures.length; index++) {
+            const full = signatures[index];
+            const condensed = full.subarray(0, 76 + 2 * 16);
+            assert.deepEqual(verifyMTLMLDSASignature(dnskey.data.key, full, messages[index], 19),
+                { verified: true, reason: '' });
+            assert.deepEqual(verifyMTLMLDSASignature(dnskey.data.key, condensed, messages[index], 19, [signatures[0]]),
+                { verified: true, reason: '' });
+
+            const altered = Buffer.from(full);
+            altered[76] ^= 1;
+            assert.equal(verifyMTLMLDSASignature(dnskey.data.key, altered, messages[index], 19).verified, false);
+        }
+
+        const invalidRange = Buffer.from(signatures[0]);
+        invalidRange.writeBigUInt64BE(left + 2n, 66);
+        assert.equal(verifyMTLMLDSASignature(dnskey.data.key, invalidRange, messages[0], 19).verified, false);
+
+        const shortPath = makeRrsigSignature(messages[0], left, left, left + 3n, [paths[0][0]], ladder);
+        assert.equal(verifyMTLMLDSASignature(dnskey.data.key, shortPath, messages[0], 19).verified, false);
+
+        const outsideRung = Buffer.from(signatures[0]);
+        outsideRung.writeBigUInt64BE(left + 4n, 50);
+        assert.equal(verifyMTLMLDSASignature(dnskey.data.key, outsideRung, messages[0], 19).verified, false);
+    }
 });
 
 test('getResourceRecord shares signed MTL ladders across RRSIGs in the same DNS response', async () => {

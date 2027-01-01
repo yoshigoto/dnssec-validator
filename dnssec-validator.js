@@ -913,7 +913,7 @@ function verifyMtlAuthenticationPath(condensed, message, ladder) {
         let siblingRight;
         let leftHash;
         let rightHash;
-        if (nodeLeft % parentSpan === 0n) {
+        if ((nodeLeft - condensed.rungLeft) % parentSpan === 0n) {
             siblingLeft = nodeRight + 1n;
             siblingRight = siblingLeft + span - 1n;
             leftHash = nodeHash;
@@ -953,7 +953,7 @@ function verifyMTLMLDSASignature(publicKeyBuffer, signatureBuffer, messageBuffer
         if (!Buffer.isBuffer(signatureBuffer)) throw new Error('RRSIG signature is missing');
         const condensed = parseMtlCondensedSignature(signatureBuffer);
         const rungWidth = condensed.rungRight - condensed.rungLeft + 1n;
-        if ((rungWidth & (rungWidth - 1n)) !== 0n || condensed.rungLeft % rungWidth !== 0n) {
+        if ((rungWidth & (rungWidth - 1n)) !== 0n) {
             throw new Error('MTL target rung is not a perfect binary tree');
         }
         let expectedPathLength = 0;

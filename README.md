@@ -103,7 +103,7 @@ npm test
 
 署名検証テストでは、対応する全アルゴリズムと8種類のレコードを対象に、RRset の順序や TTL の違いを許容すること、データや署名の改ざんを拒否することを確認します。API を通した信頼の連鎖や、NSEC / NSEC3 による NODATA・NXDOMAIN の証明もテストします。
 
-通常の ML-DSA-44 (algorithm 18) は固定ベクトルを使い、署名を再生成せずに検証します。このベクトルはプロジェクト内で作成したもので、公式の適合性ベクトルではなく、実際の権威サーバーとの相互運用を保証するものでもありません。MTL-ML-DSA-44 (algorithm 19) は [draft-07](https://datatracker.ietf.org/doc/draft-kaizer-dnsop-ml-dsa-mtl-dnssec/07/) に従い、cSHAKE128 の Merkle 認証パスと署名済みラダーを検証します。秘密鍵は含まず、通常のテストに外部通信は不要です。
+通常の ML-DSA-44 (algorithm 18) は固定ベクトルを使い、署名を再生成せずに検証します。このベクトルはプロジェクト内で作成したもので、公式の適合性ベクトルではなく、実際の権威サーバーとの相互運用を保証するものでもありません。MTL-ML-DSA-44 (algorithm 19) は [draft-07](https://datatracker.ietf.org/doc/draft-kaizer-dnsop-ml-dsa-mtl-dnssec/07/) に従い、cSHAKE128 の Merkle 認証パスと署名済みラダーを検証します。認証パスは対象 rung の左端を基準とし、binary rung strategy 以外の完全二分木にも対応します。秘密鍵は含まず、通常のテストに外部通信は不要です。
 
 画面テストは jsdom で HTML とクライアントスクリプトを読み込み、DOM の構造や API 応答に応じた表示を確認します。実ブラウザーでのレイアウト、レスポンシブ表示、CSS・CSP の適用を検証する E2E テストではありません。
 
