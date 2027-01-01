@@ -1103,7 +1103,7 @@ test('必須でない CDS ダイジェストの差分は整合性判定に使わ
 
 test('権威サーバー間のNS RRsetを順序に依存せず比較する', async () => {
     const result = await compareAuthorityRecordSets('child.example.test', ['ns1.test', 'ns2.test'], 'NS', {
-        resolveHostnameIPv4Self: async hostname => hostname === 'ns1.test' ? '192.0.2.1' : '192.0.2.2',
+        resolveAddresses: async hostname => hostname === 'ns1.test' ? ['192.0.2.1', '2001:db8::1'] : ['192.0.2.2'],
         queryDirectlyUDP: async (domain, serverIp, cache, type, queryOptions) => {
             assert.equal(domain, 'child.example.test');
             assert.equal(type, 'NS');
@@ -1123,15 +1123,15 @@ test('権威サーバー間のNS RRsetを順序に依存せず比較する', asy
     assert.equal(result.complete, true);
     assert.equal(result.consistent, true);
     assert.equal(result.hasDifferences, false);
-    assert.deepEqual(result.servers.map(server => server.recordCount), [2, 2]);
+    assert.deepEqual(result.servers.map(server => server.recordCount), [2, 2, 2]);
 });
 
 test('権威サーバー間のDS差分と問い合わせ失敗を報告する', async () => {
     const result = await compareAuthorityRecordSets('child.example.test', ['ns1.test', 'ns2.test', 'ns3.test'], 'DS', {
-        resolveHostnameIPv4Self: async hostname => ({
-            'ns1.test': '192.0.2.1',
-            'ns2.test': '192.0.2.2',
-            'ns3.test': '192.0.2.3'
+        resolveAddresses: async hostname => ({
+            'ns1.test': ['192.0.2.1'],
+            'ns2.test': ['192.0.2.2'],
+            'ns3.test': ['192.0.2.3']
         })[hostname],
         queryDirectlyUDP: async (domain, serverIp) => {
             if (serverIp === '192.0.2.3') return { error: 'TIMEOUT' };
@@ -1151,6 +1151,51 @@ test('権威サーバー間のDS差分と問い合わせ失敗を報告する', 
     assert.equal(result.consistent, false);
     assert.equal(result.hasDifferences, true);
     assert.deepEqual(result.servers.map(server => server.status), ['ok', 'ok', 'error']);
+});
+
+test('権威比較はアドレス取得失敗やNS上限を全台一致にしない', async () => {
+    const queryDirectlyUDP = async () => ({ rcode: 'NOERROR', answers: [] });
+    const failed = await compareAuthorityRecordSets('example.test', ['ns1.test'], 'DS', {
+        resolveAddresses: async () => { throw new Error('address lookup failed'); },
+        resolveHostnameIPv4Self: async () => '192.0.2.1',
+        queryDirectlyUDP
+    });
+    assert.equal(failed.complete, false);
+    assert.equal(failed.consistent, false);
+    assert.ok(failed.servers.some(server => server.status === 'ok'));
+    assert.ok(failed.servers.some(server => server.error === 'address lookup failed'));
+    const partial = await compareAuthorityRecordSets('example.test', ['ns1.test'], 'DS', {
+        resolveAddresses: async () => {
+            const error = new Error('AAAA lookup failed');
+            error.addresses = ['192.0.2.2'];
+            throw error;
+        },
+        resolveHostnameIPv4Self: async () => '192.0.2.1',
+        queryDirectlyUDP
+    });
+    assert.equal(partial.complete, false);
+    assert.ok(partial.servers.some(server => server.ip === '192.0.2.2' && server.status === 'ok'));
+    const truncated = await compareAuthorityRecordSets('example.test', ['ns1.test'], 'DS', {
+        nameserversComplete: false, resolveAddresses: async () => ['192.0.2.1'], queryDirectlyUDP
+    });
+    assert.equal(truncated.complete, false);
+    assert.equal(truncated.consistent, false);
+});
+
+test('同一NSの別アドレス間の差分とDNSエラーを検出する', async () => {
+    const result = await compareAuthorityRecordSets('example.test', ['ns.example.test'], 'DS', {
+        resolveAddresses: async () => ['192.0.2.1', '192.0.2.2', '2001:db8::1'],
+        queryDirectlyUDP: async (name, ip) => ip === '2001:db8::1' ? { rcode: 'SERVFAIL' } : ({
+            rcode: 'NOERROR',
+            answers: [{ name, type: 'DS', data: {
+                keyTag: 1234, algorithm: 8, digestType: 2, digest: Buffer.alloc(32, ip.endsWith('.1') ? 1 : 2)
+            } }]
+        })
+    });
+    assert.equal(result.hasDifferences, true);
+    assert.equal(result.complete, false);
+    assert.equal(result.consistent, false);
+    assert.ok(result.servers.some(server => server.ip === '2001:db8::1' && server.status === 'error'));
 });
 
 test('out-of-bailiwick の参照アドレスは使わず NS 名を自己解決する', async () => {

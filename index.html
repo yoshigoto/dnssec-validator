@@ -137,7 +137,7 @@
             <div class="legend" data-en="The arrow label shows the result of verifying the hash between the parent and child zones.">矢印のラベルは、親と子の関係に対するハッシュ値検証の結果です。</div>
             <section id="authorityChecks" class="authority-checks" aria-live="polite">
                 <h2 data-en="Compare authoritative server responses">権威サーバー間の応答比較</h2>
-                <p data-en="Compares the parent's delegated NS/DS and the child's authoritative NS/DNSKEY. RRSIG records are not compared.">親の委任 NS/DS と子の権威 NS/DNSKEY を比較します。RRSIG はこの表の比較対象外です。</p>
+                <p data-en="Compares the parent's delegated NS/DS and the child's authoritative NS/DNSKEY at all discovered addresses. Without a local validating resolver the comparison is incomplete. RRSIG records are not compared.">親の委任 NS/DS と子の権威 NS/DNSKEY を取得できた各アドレスで比較します。ローカル検証リゾルバーが未設定の場合は不完全な比較です。RRSIG はこの表の比較対象外です。</p>
                 <div class="authority-table-wrap">
                     <table>
                         <caption class="visually-hidden" data-en="Authoritative server response comparison">権威サーバー応答の比較</caption>

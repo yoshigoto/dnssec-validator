@@ -130,7 +130,10 @@ test('ローカルリゾルバーから両アドレス種別を取得し、名�
     const options = { server: `${LOCALHOST}:${server.udpPort}` };
     assert.deepEqual(await resolveWithValidatingResolver('ns.example.test', options), ['192.0.2.1', '192.0.2.2']);
     assert.deepEqual(server.queries.map(query => query.questions[0].type).sort(), ['A', 'AAAA']);
-    await assert.rejects(resolveWithValidatingResolver('failed.example.test', options));
+    await assert.rejects(resolveWithValidatingResolver('failed.example.test', options), error => {
+        assert.deepEqual(error.addresses, ['192.0.2.1', '192.0.2.2']);
+        return true;
+    });
     await assert.rejects(resolveWithValidatingResolver('ns.example.test', { server: '8.8.8.8' }), /ループバック/);
 });
 

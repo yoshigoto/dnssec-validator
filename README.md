@@ -183,7 +183,7 @@ Content-Type: application/json
 
 `diagram.authorityChecks` には、親側の NS / DS と子側の NS / DNSKEY について、権威サーバー間の応答比較が含まれます。問い合わせに失敗したサーバーは、RRset の差分とは分けて記録します。`diagram.dsProposal` には、親の DS と子の CDS / CDNSKEY から算出した提案との差分が含まれます。各提案の状態は `match`、`different`、`delete`、`absent`、`invalid`、`error` のいずれかです。削除要求と他レコードの混在は `invalid` です。提案を取得できない場合は `null` になることがあります。
 
-`DNSSEC_VALIDATOR_VALIDATING_RESOLVER=127.0.0.1:53` のように DNSSEC 検証済みのローカル再帰リゾルバーを設定すると、委任 NS の A / AAAA と親の glue を使い、各アドレスの CDS / CDNSKEY 応答を比較します。`::1` や `[::1]:53` も指定できます。ローカルリゾルバー自体の DNSSEC 検証設定は管理者が保証してください。未設定、名前解決・問い合わせ失敗、探索上限到達時は一致を確定しません。この診断は提案レコードの署名や完全な信頼の連鎖を検証するものではありません。ローカルリゾルバーへのアドレス問い合わせは既存の権威 DNS 向け送信予算とは別に、NS あたり A / AAAA 各1回に制限します。
+`DNSSEC_VALIDATOR_VALIDATING_RESOLVER=127.0.0.1:53` のように DNSSEC 検証済みのローカル再帰リゾルバーを設定すると、委任 NS の A / AAAA と親の追加セクションにある NS アドレスを使い、各アドレスの CDS / CDNSKEY 応答を比較します。親・子の NS / DS / DNSKEY 比較にも同じアドレス解決を使います。`::1` や `[::1]:53` も指定できます。ローカルリゾルバー自体の DNSSEC 検証設定は管理者が保証してください。未設定、名前解決・問い合わせ失敗、探索上限到達時は一致を確定しません。この診断は提案レコードや委任情報の署名、完全な信頼の連鎖を検証するものではありません。ローカルリゾルバーへの解決要求は既存の権威 DNS 向け送信予算とは別で、1検証中は同一 NS の A / AAAA 解決結果を共有します。
 
 同一サーバーの CDS と CDNSKEY も SHA-256 の DS に変換して照合し、示す鍵が異なる場合は不一致とします。整合性判定では IANA の DS Digest Algorithms レジストリの `Implement for DNSSEC Delegation` が `MUST` の種別のみを対象とします（現在は SHA-256、変更時は実装の更新が必要です）。その他の CDS は親 DS との差分表示には含めますが、整合性判定から除外した種別を表示します。
 

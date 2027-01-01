@@ -351,25 +351,25 @@ async function compareAuthorityRecordSets(zoneApex, nameservers, recordType, opt
     const queryUdp = options.queryDirectlyUDP || queryPublicNameserverUDP;
     const dnsResponseCache = options.dnsResponseCache || dnssecResponseCache;
     const normalizedApex = normalizeResolverDnsName(zoneApex);
-    const targetNameservers = [...new Set(nameservers)].slice(0, MAX_NAMESERVERS_PER_ZONE);
-    const servers = await Promise.all(targetNameservers.map(async nameserver => {
+    const allNameservers = [...new Set(nameservers.map(normalizeResolverDnsName))];
+    const targetNameservers = allNameservers.slice(0, MAX_NAMESERVERS_PER_ZONE);
+    const resolved = await Promise.all(targetNameservers.map(async name => ({
+        name, ...await getComparisonAddresses(name, { ...options, allowFallback: true })
+    })));
+    const servers = resolved.flatMap(({ name, errors }) => errors.map(error => ({ name, ip: '', status: 'error', error })));
+    const targets = resolved.flatMap(({ name, addresses }) => addresses.map(ip => ({ name, ip })));
+    const responses = await mapConcurrent(targets, 8, async ({ name, ip: serverIp }) => {
         try {
-            const serverIp = await getARecord(nameserver, {
-                queryDirectlyUDP: queryUdp,
-                resolveHostnameIPv4Self: options.resolveHostnameIPv4Self,
-                resolveHostnameIPv6Self: options.resolveHostnameIPv6Self,
-                knownAddresses: options.knownAddresses,
-                dnsResponseCache
-            });
             const response = await queryUdp(zoneApex, serverIp, dnsResponseCache, recordType, { useEdns: true, dnssecOk: true });
             if (response.error) {
                 throw new Error(`${response.error}${response.detail ? ` (${response.detail})` : ''}`);
             }
+            if (response.rcode !== 'NOERROR') throw new Error(`応答コード: ${response.rcode || '不明'}`);
             const sections = recordType === 'NS' ? [...(response.answers || []), ...(response.authorities || [])] : (response.answers || []);
             const records = sections.filter(record => record.type === recordType && normalizeResolverDnsName(record.name) === normalizedApex);
             const values = [...new Set(records.map(record => JSON.stringify(getAuthorityRecordValue(record))))].sort();
             return {
-                name: normalizeResolverDnsName(nameserver),
+                name,
                 ip: serverIp,
                 status: 'ok',
                 rcode: response.rcode || '',
@@ -378,13 +378,16 @@ async function compareAuthorityRecordSets(zoneApex, nameservers, recordType, opt
                 fingerprint: JSON.stringify(values)
             };
         } catch (error) {
-            return { name: normalizeResolverDnsName(nameserver), ip: '', status: 'error', error: error.message };
+            return { name, ip: serverIp, status: 'error', error: error.message };
         }
-    }));
+    });
+    servers.push(...responses);
+    servers.sort((a, b) => a.name.localeCompare(b.name) || a.ip.localeCompare(b.ip));
 
     const successfulServers = servers.filter(server => server.status === 'ok');
     const fingerprints = new Set(successfulServers.map(server => server.fingerprint));
-    const complete = servers.length > 0 && successfulServers.length === servers.length;
+    const complete = options.nameserversComplete !== false && allNameservers.length <= MAX_NAMESERVERS_PER_ZONE &&
+        servers.length > 0 && successfulServers.length === servers.length;
     return {
         recordType,
         complete,
@@ -438,6 +441,7 @@ async function getZoneApex(domain, options = {}) {
     let currentNs = options.initialNameserver || ROOT_NAMESERVER;
     let parentNs = '';
     let parentNameservers = [];
+    let parentDelegationComplete = false;
     let childNameservers = [];
     let childGlue = {};
     let childDelegationComplete = false;
@@ -564,12 +568,13 @@ async function getZoneApex(domain, options = {}) {
                     break;
                 }
                 parentNameservers = childNameservers;
+                parentDelegationComplete = childDelegationComplete;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
                 childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE;
                 childGlue = {};
                 for (const record of additionals) {
                     if ((record.type === 'A' || record.type === 'AAAA') &&
-                        isInBailiwickGlue(record, childNameservers, nsRecords[0].name) && net.isIP(record.data)) {
+                        childNameservers.some(name => normalizeResolverDnsName(name) === normalizeResolverDnsName(record.name)) && net.isIP(record.data)) {
                         const name = normalizeResolverDnsName(record.name);
                         (childGlue[name] ||= []).push(record.data);
                     }
@@ -643,6 +648,7 @@ async function getZoneApex(domain, options = {}) {
 
     if (zoneApex && childNameservers.length > 0 && lastDelegationZone !== normalizeResolverDnsName(zoneApex)) {
         parentNameservers = childNameservers;
+        parentDelegationComplete = childDelegationComplete;
         parentNs = parentNameservers[0];
         childNameservers = [];
         childGlue = {};
@@ -662,7 +668,7 @@ async function getZoneApex(domain, options = {}) {
         }
     }
 
-    return { currentNs: currentNs, parentNs: parentNs, parentNameservers, childNameservers, childGlue, childDelegationComplete, zoneApex: zoneApex, rcode: rcode, hasCnameOrDname: hasCnameOrDname, discoveryError };
+    return { currentNs: currentNs, parentNs: parentNs, parentNameservers, parentDelegationComplete, childNameservers, childGlue, childDelegationComplete, zoneApex: zoneApex, rcode: rcode, hasCnameOrDname: hasCnameOrDname, discoveryError };
 }
 
 // --- ヘルパー関数: RRSIG 署名の有効期限チェック ---
@@ -1133,7 +1139,7 @@ async function resolveWithValidatingResolver(name, options = {}) {
     const abort = () => resolver.cancel();
     signal?.addEventListener('abort', abort, { once: true });
     try {
-        const addresses = await Promise.all(['resolve4', 'resolve6'].map(async method => {
+        const results = await Promise.allSettled(['resolve4', 'resolve6'].map(async method => {
             try {
                 return await resolver[method](name);
             } catch (error) {
@@ -1141,13 +1147,57 @@ async function resolveWithValidatingResolver(name, options = {}) {
                 throw error;
             }
         }));
-        return addresses.flat();
-    } catch (error) {
-        resolver.cancel();
-        throw error;
+        const addresses = results.filter(result => result.status === 'fulfilled').flatMap(result => result.value);
+        const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+        if (failures.length) {
+            const error = new AggregateError(failures, failures.map(failure => failure.message).join('; '));
+            error.addresses = addresses;
+            throw error;
+        }
+        return addresses;
     } finally {
         signal?.removeEventListener('abort', abort);
     }
+}
+
+async function mapConcurrent(items, limit, callback) {
+    const results = new Array(items.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) {
+            const index = next++;
+            results[index] = await callback(items[index]);
+        }
+    }));
+    return results;
+}
+
+async function getComparisonAddresses(name, options = {}) {
+    const errors = [];
+    let addresses = [...new Set(options.glue?.[name] || [])];
+    if (net.isIP(name)) return { addresses: [name], errors };
+    try {
+        const resolveAddresses = options.resolveAddresses || resolveWithValidatingResolver;
+        const resolved = await resolveAddresses(name);
+        if (!Array.isArray(resolved) || resolved.some(ip => !net.isIP(ip))) throw new Error('不正なアドレス応答です');
+        addresses = [...new Set([...addresses, ...resolved])];
+    } catch (error) {
+        errors.push(error.message);
+        addresses = [...new Set([...addresses, ...(error.addresses || [])])];
+        if (options.allowFallback) {
+            try {
+                addresses = [...new Set([...addresses, await getARecord(name, options)])];
+            } catch (fallbackError) {
+                errors.push(fallbackError.message);
+            }
+        }
+    }
+    if (addresses.length > MAX_ADDRESSES_PER_NAMESERVER) {
+        errors.push(`アドレス数が上限${MAX_ADDRESSES_PER_NAMESERVER}件を超えました。`);
+        addresses = addresses.slice(0, MAX_ADDRESSES_PER_NAMESERVER);
+    }
+    if (!addresses.length) errors.push('アドレスを取得できませんでした。');
+    return { addresses, errors };
 }
 
 async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, options = {}) {
@@ -1156,21 +1206,14 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
         result.errors.push('親の委任NS一覧を完全に取得できませんでした。');
     }
     const queryUdp = options.queryDirectlyUDP || queryPublicNameserverUDP;
-    const resolveAddresses = options.resolveAddresses || resolveWithValidatingResolver;
-    const nameservers = [...new Set((delegation.nameservers || []).map(normalizeResolverDnsName))];
-    await Promise.all(nameservers.map(async name => {
-        let addresses = [...new Set(delegation.glue?.[name] || [])];
-        try {
-            addresses = [...new Set([...addresses, ...await resolveAddresses(name)])];
-        } catch (error) {
-            result.errors.push(`${name}: ${error.message}`);
-        }
-        if (addresses.length > MAX_ADDRESSES_PER_NAMESERVER) {
-            result.errors.push(`${name}: アドレス数が上限を超えました。`);
-            addresses = addresses.slice(0, MAX_ADDRESSES_PER_NAMESERVER);
-        }
-        if (!addresses.length) result.errors.push(`${name}: アドレスを取得できませんでした。`);
-        await Promise.all(addresses.map(async ip => {
+    const allNameservers = [...new Set((delegation.nameservers || []).map(normalizeResolverDnsName))];
+    if (allNameservers.length > MAX_NAMESERVERS_PER_ZONE) result.errors.push('委任NS数が上限を超えました。');
+    const resolved = await Promise.all(allNameservers.slice(0, MAX_NAMESERVERS_PER_ZONE).map(async name => ({
+        name, ...await getComparisonAddresses(name, { ...options, glue: delegation.glue })
+    })));
+    for (const { name, errors } of resolved) result.errors.push(...errors.map(error => `${name}: ${error}`));
+    const targets = resolved.flatMap(({ name, addresses }) => addresses.map(ip => ({ name, ip })));
+    result.servers = await mapConcurrent(targets, 8, async ({ name, ip }) => {
             const authoritativeQuery = async (...args) => {
                 const response = await queryUdp(...args);
                 if (!response.error && !(response.flags & dnsPacket.AUTHORITATIVE_ANSWER)) {
@@ -1181,9 +1224,8 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
             const proposal = await diagnoseDsProposals(zoneApex, parentDsInfo, ip, {
                 ...options, queryDirectlyUDP: authoritativeQuery
             });
-            result.servers.push({ name, ip, cds: proposal.cds, cdnskey: proposal.cdnskey });
-        }));
-    }));
+            return { name, ip, cds: proposal.cds, cdnskey: proposal.cdnskey };
+    });
     result.servers.sort((a, b) => a.name.localeCompare(b.name) || a.ip.localeCompare(b.ip));
     let different = false;
     for (const type of ['cds', 'cdnskey']) {
@@ -2107,12 +2149,18 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
         const childAuthorityNames = zoneApexInfo.discoveryError ? [] : zoneApexInfo.childNameservers.length > 0
             ? zoneApexInfo.childNameservers
             : [zoneApexInfo.currentNs];
-        const comparisonOptions = { dnsResponseCache: dnssecResponseCache };
+        const addressLookups = new Map();
+        const resolveAddresses = name => {
+            if (!addressLookups.has(name)) addressLookups.set(name, resolveWithValidatingResolver(name));
+            return addressLookups.get(name);
+        };
+        const parentComparisonOptions = { dnsResponseCache: dnssecResponseCache, resolveAddresses, nameserversComplete: zoneApexInfo.parentDelegationComplete === true };
+        const childComparisonOptions = { dnsResponseCache: dnssecResponseCache, resolveAddresses, nameserversComplete: zoneApexInfo.childDelegationComplete === true, glue: zoneApexInfo.childGlue };
         const [parentNsComparison, parentDsComparison, childNsComparison, childDnskeyComparison] = await Promise.all([
-            compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'NS', comparisonOptions),
-            compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'DS', comparisonOptions),
-            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'NS', comparisonOptions),
-            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'DNSKEY', comparisonOptions)
+            compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'NS', parentComparisonOptions),
+            compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'DS', parentComparisonOptions),
+            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'NS', childComparisonOptions),
+            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'DNSKEY', childComparisonOptions)
         ]);
         diagram.authorityChecks = {
             parent: { nameservers: parentNsComparison, ds: parentDsComparison },
@@ -2149,14 +2197,18 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
             try {
                 childIp = await resolveNameserverAddress(zoneApexInfo.currentNs);
                 diagram.dsProposal = await diagnoseDsProposal(zoneApexInfo.zoneApex, parentDsInfo, childIp);
+            } catch (err) {
+                diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: [`子ゾーンの提案を取得できませんでした: ${err.message}`] };
+            }
+            try {
                 const diagnoseConsistency = validationDependencies.diagnoseProposalConsistency || diagnoseProposalConsistency;
                 diagram.dsProposal.consistency = await diagnoseConsistency(zoneApexInfo.zoneApex, parentDsInfo, {
                     nameservers: zoneApexInfo.childNameservers,
                     glue: zoneApexInfo.childGlue,
                     complete: zoneApexInfo.childDelegationComplete
-                });
+                }, { resolveAddresses });
             } catch (err) {
-                diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: [`子ゾーンの提案を取得できませんでした: ${err.message}`] };
+                diagram.dsProposal.consistency = { status: 'incomplete', servers: [], errors: [err.message] };
             }
         } else {
             diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: ['親側DSを取得できないため、提案との差分は判定できません。'] };
