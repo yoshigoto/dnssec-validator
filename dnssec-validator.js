@@ -297,11 +297,11 @@ async function getResourceRecord(domain, serverIp, rType, options = {}) {
             rrsigRecords.push(answer);
         }
     }
-    if (rType === 'DNSKEY' && resourceRecords.length > MAX_DNSKEY_RRSET_SIZE) {
-        throw new Error(`${serverIp}のDNSKEY RRsetが多すぎます (${resourceRecords.length}件、上限${MAX_DNSKEY_RRSET_SIZE}件)`);
+    if ((rType === 'DNSKEY' || rType === 'CDNSKEY') && resourceRecords.length > MAX_DNSKEY_RRSET_SIZE) {
+        throw new Error(`${serverIp}の${rType} RRsetが多すぎます (${resourceRecords.length}件、上限${MAX_DNSKEY_RRSET_SIZE}件)`);
     }
-    if (rType === 'DS' && resourceRecords.length > MAX_DS_RRSET_SIZE) {
-        throw new Error(`${serverIp}のDS RRsetが多すぎます (${resourceRecords.length}件、上限${MAX_DS_RRSET_SIZE}件)`);
+    if ((rType === 'DS' || rType === 'CDS') && resourceRecords.length > MAX_DS_RRSET_SIZE) {
+        throw new Error(`${serverIp}の${rType} RRsetが多すぎます (${resourceRecords.length}件、上限${MAX_DS_RRSET_SIZE}件)`);
     }
     if (resourceRecords.length === 0) rrsigRecords.length = 0;
     const authorityRecords = res.authorities || [];
@@ -365,6 +365,9 @@ async function compareAuthorityRecordSets(zoneApex, nameservers, recordType, opt
                 throw new Error(`${response.error}${response.detail ? ` (${response.detail})` : ''}`);
             }
             if (response.rcode !== 'NOERROR') throw new Error(`応答コード: ${response.rcode || '不明'}`);
+            if (options.expectAuthoritative && !(response.flags & dnsPacket.AUTHORITATIVE_ANSWER)) {
+                throw new Error('権威応答ではありません');
+            }
             const sections = recordType === 'NS' ? [...(response.answers || []), ...(response.authorities || [])] : (response.answers || []);
             const records = sections.filter(record => record.type === recordType && normalizeResolverDnsName(record.name) === normalizedApex);
             const values = [...new Set(records.map(record => JSON.stringify(getAuthorityRecordValue(record))))].sort();
@@ -1086,7 +1089,7 @@ async function diagnoseDsProposals(zoneApex, parentDsInfo, childIp, options = {}
                 ? proposal.keyTag === 0 && proposal.algorithm === 0 && proposal.digestType === 0 && proposal.digest === '00'
                 : proposal.flags === 0 && proposal.algorithm === 0 && proposal.key.length === 1 && proposal.key[0] === 0;
             const deletionCount = proposals.filter(isDeletion).length;
-            if (deletionCount && proposals.length !== 1) {
+            if (deletionCount && deletionCount !== proposals.length) {
                 result[type] = { status: 'invalid', error: '削除要求と他のレコードが混在しています' };
             } else if (deletionCount) {
                 result[type] = { status: 'delete', proposed: [], toAdd: [], toRemove: result.parentDs };
@@ -1219,6 +1222,11 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
                 if (!response.error && !(response.flags & dnsPacket.AUTHORITATIVE_ANSWER)) {
                     return { error: 'NOT_AUTHORITATIVE' };
                 }
+                if (!response.error && response.rcode === 'NOERROR' &&
+                    !(response.answers || []).some(record => record.type === args[3] && normalizeResolverDnsName(record.name) === normalizeResolverDnsName(zoneApex)) &&
+                    !(response.authorities || []).some(record => record.type === 'SOA' && normalizeResolverDnsName(record.name) === normalizeResolverDnsName(zoneApex))) {
+                    return { error: 'MISSING_NEGATIVE_SOA' };
+                }
                 return response;
             };
             const proposal = await diagnoseDsProposals(zoneApex, parentDsInfo, ip, {
@@ -1242,14 +1250,14 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
             }));
         if (fingerprints.size > 1) different = true;
     }
-    result.crossTypeDifferent = result.servers.some(({ cds, cdnskey }) => {
-        if (!cds || !cdnskey || ['error', 'invalid'].includes(cds.status) || ['error', 'invalid'].includes(cdnskey.status)) return false;
-        if (cds.status === 'delete' || cdnskey.status === 'delete') return cds.status !== cdnskey.status;
-        const keys = response => [...new Set((response.proposed || [])
+    const typeFingerprints = type => result.servers.map(server => server[type])
+        .filter(response => response && !['error', 'invalid'].includes(response.status))
+        .map(response => response.status === 'delete' ? 'delete' : JSON.stringify([...new Set((response.proposed || [])
             .filter(record => CONSISTENCY_DIGEST_TYPES.has(record.digestType))
-            .map(record => JSON.stringify(record)))].sort();
-        return JSON.stringify(keys(cds)) !== JSON.stringify(keys(cdnskey));
-    });
+            .map(record => JSON.stringify(record)))].sort()));
+    const cdsFingerprints = typeFingerprints('cds');
+    const cdnskeyFingerprints = typeFingerprints('cdnskey');
+    result.crossTypeDifferent = cdsFingerprints.some(cds => cdnskeyFingerprints.some(cdnskey => cds !== cdnskey));
     if (result.crossTypeDifferent) different = true;
     result.ignoredDigestTypes = [...new Set(result.servers.flatMap(server => (server.cds?.proposed || [])
         .map(record => record.digestType).filter(type => !CONSISTENCY_DIGEST_TYPES.has(type))))].sort((a, b) => a - b);
@@ -2158,9 +2166,9 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
         const childComparisonOptions = { dnsResponseCache: dnssecResponseCache, resolveAddresses, nameserversComplete: zoneApexInfo.childDelegationComplete === true, glue: zoneApexInfo.childGlue };
         const [parentNsComparison, parentDsComparison, childNsComparison, childDnskeyComparison] = await Promise.all([
             compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'NS', parentComparisonOptions),
-            compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'DS', parentComparisonOptions),
-            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'NS', childComparisonOptions),
-            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'DNSKEY', childComparisonOptions)
+            compareAuthorityRecords(zoneApexInfo.zoneApex, parentAuthorityNames, 'DS', { ...parentComparisonOptions, expectAuthoritative: true }),
+            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'NS', { ...childComparisonOptions, expectAuthoritative: true }),
+            compareAuthorityRecords(zoneApexInfo.zoneApex, childAuthorityNames, 'DNSKEY', { ...childComparisonOptions, expectAuthoritative: true })
         ]);
         diagram.authorityChecks = {
             parent: { nameservers: parentNsComparison, ds: parentDsComparison },

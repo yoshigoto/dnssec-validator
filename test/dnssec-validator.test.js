@@ -999,10 +999,12 @@ test('削除要求と不在・更新・他レコードの混在を不一致と�
         resolveAddresses: async () => ['192.0.2.1', '192.0.2.2'],
         queryDirectlyUDP: async (domain, ip, cache, type) => ({
             rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
-            answers: makeRecords(ip, type).map(data => ({ name: domain, type, data }))
+            answers: makeRecords(ip, type).map(data => ({ name: domain, type, data })),
+            authorities: [{ name: domain, type: 'SOA', data: {} }]
         })
     });
     assert.equal((await run((ip, type) => [deletes[type]])).status, 'consistent');
+    assert.equal((await run((ip, type) => [deletes[type], deletes[type]])).status, 'consistent');
     assert.equal((await run((ip, type) => ip.endsWith('.1') ? [deletes[type]] : [])).status, 'inconsistent');
     assert.equal((await run((ip, type) => ip.endsWith('.1') ? [deletes[type]] : [updates[type]])).status, 'inconsistent');
     assert.equal((await run((ip, type) => type === 'CDS' ? [deletes[type]] : [])).status, 'inconsistent');
@@ -1058,10 +1060,15 @@ test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未
     const different = await diagnoseProposalConsistency(name, parent, delegation, {
         ...options,
         queryDirectlyUDP: async (...args) => args[1] === '192.0.2.2'
-            ? { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [] }
+            ? { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [], authorities: [{ name, type: 'SOA', data: {} }] }
             : options.queryDirectlyUDP(...args)
     });
     assert.equal(different.status, 'inconsistent');
+    const invalidNodata = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [] })
+    });
+    assert.equal(invalidNodata.status, 'incomplete');
     const otherKey = { ...key, key: Buffer.from('different-public-key') };
     const crossType = await diagnoseProposalConsistency(name, parent, delegation, {
         ...options,
@@ -1072,6 +1079,19 @@ test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未
     });
     assert.equal(crossType.status, 'inconsistent');
     assert.equal(crossType.crossTypeDifferent, true);
+    const splitResponses = await diagnoseProposalConsistency(name, parent, {
+        complete: true, nameservers: ['ns1.example.test', 'ns2.example.test']
+    }, {
+        resolveAddresses: async ns => [ns.startsWith('ns1') ? '192.0.2.1' : '192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => {
+            if ((ip.endsWith('.1') && type === 'CDNSKEY') || (ip.endsWith('.2') && type === 'CDS')) return { error: 'TIMEOUT' };
+            return { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(otherKey) }] };
+        }
+    });
+    assert.equal(splitResponses.status, 'inconsistent');
+    assert.equal(splitResponses.crossTypeDifferent, true);
+    assert.ok(splitResponses.errors.length);
     const unresolved = await diagnoseProposalConsistency(name, parent, delegation, {
         ...options, resolveAddresses: async () => { throw new Error('address lookup failed'); }
     });
@@ -1196,6 +1216,16 @@ test('同一NSの別アドレス間の差分とDNSエラーを検出する', asy
     assert.equal(result.complete, false);
     assert.equal(result.consistent, false);
     assert.ok(result.servers.some(server => server.ip === '2001:db8::1' && server.status === 'error'));
+});
+
+test('権威応答が必要な比較では非権威応答を未確認にする', async () => {
+    const result = await compareAuthorityRecordSets('example.test', ['ns.example.test'], 'DNSKEY', {
+        expectAuthoritative: true,
+        resolveAddresses: async () => ['192.0.2.1'],
+        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', flags: 0, answers: [] })
+    });
+    assert.equal(result.complete, false);
+    assert.equal(result.servers[0].status, 'error');
 });
 
 test('out-of-bailiwick の参照アドレスは使わず NS 名を自己解決する', async () => {
@@ -1419,6 +1449,7 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
         denialRrsigRecords: []
     });
     let corruptAddressSignature = false;
+    let observedDelegation;
     const authorityComparison = recordType => ({
         recordType,
         complete: true,
@@ -1434,6 +1465,8 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
             currentNs: 'ns.child.example.test',
             parentNameservers: ['ns.example.test'],
             childNameservers: ['ns.child.example.test'],
+            childGlue: { 'ns.child.example.test': ['192.0.2.2'] },
+            childDelegationComplete: true,
             rcode: 'NOERROR',
             hasCnameOrDname: false
         }),
@@ -1452,7 +1485,11 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
             throw new Error(`Unexpected query ${recordType} for ${queryName}`);
         },
         compareAuthorityRecordSets: async (zone, nameservers, recordType) => authorityComparison(recordType),
-        diagnoseDsProposals: async () => ({ parentDs: [], cds: null, cdnskey: null, notes: [] })
+        diagnoseDsProposals: async () => ({ parentDs: [], cds: null, cdnskey: null, notes: [] }),
+        diagnoseProposalConsistency: async (zone, parent, delegation) => {
+            observedDelegation = { zone, delegation };
+            return { status: 'incomplete', servers: [], errors: ['test'] };
+        }
     };
 
     const server = app.listen(0);
@@ -1469,6 +1506,10 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
         assert.equal(secureResult.success, true);
         assert.deepEqual(secureResult.diagram.checks, { dsSignature: true, dnskeySignature: true, dsKeyMatch: true });
         assert.equal(secureResult.diagram.child.aRecordValidation.signatures[0].trustChainVerified, true);
+        assert.deepEqual(observedDelegation, { zone: domain, delegation: {
+            nameservers: ['ns.child.example.test'], glue: { 'ns.child.example.test': ['192.0.2.2'] }, complete: true
+        } });
+        assert.equal(secureResult.diagram.dsProposal.consistency.status, 'incomplete');
 
         corruptAddressSignature = true;
         const secondResponse = await request(server, {
@@ -2580,11 +2621,13 @@ test('期限切れのレート制限・DNS応答キャッシュを掃除する',
     assert.equal(checkRateLimit('stale-client').remaining, 59);
 });
 
-test('DS RRsetの件数を制限する', async () => {
-    const dsRecord = { name: 'example.test', type: 'DS', data: makeDsForDnskey('example.test', makeDnskeyData()) };
-    await assert.rejects(getResourceRecord('example.test', '192.0.2.3', 'DS', {
-        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', answers: Array.from({ length: 17 }, () => dsRecord), authorities: [] })
-    }), /DS RRsetが多すぎます/);
+test('DS/CDS/CDNSKEY RRsetの件数を制限する', async () => {
+    for (const [type, count] of [['DS', 17], ['CDS', 17], ['CDNSKEY', 33]]) {
+        const record = { name: 'example.test', type, data: Buffer.alloc(5) };
+        await assert.rejects(getResourceRecord('example.test', '192.0.2.3', type, {
+            queryDirectlyUDP: async () => ({ rcode: 'NOERROR', answers: Array.from({ length: count }, () => record), authorities: [] })
+        }), new RegExp(`${type} RRsetが多すぎます`));
+    }
 });
 
 test('1クライアントの同時実行数を制限し、他のクライアントは処理を続けられる', async () => {
