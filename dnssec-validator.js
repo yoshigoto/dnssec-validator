@@ -616,7 +616,8 @@ async function getZoneApex(domain, options = {}) {
                 parentDelegationComplete = childDelegationComplete;
                 parentGlue = childGlue;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
-                childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE &&
+                childDelegationComplete = res.rcode === 'NOERROR' &&
+                    new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE &&
                     !(res.flags & dnsPacket.TRUNCATED_RESPONSE);
                 const referralServerZone = isRootNameserver ? '.' : (lastDelegationZone || delegationZone);
                 childGlue = collectReferralAddresses(nsRecords, additionals, delegationZone, referralServerZone);
@@ -1234,7 +1235,6 @@ async function mapConcurrent(items, limit, callback) {
 async function getComparisonAddresses(name, options = {}) {
     const errors = [];
     let addresses = [...new Set(getGlueAddresses(options.glue, name))];
-    if (net.isIP(name)) return { addresses: [name], errors };
     try {
         const resolveAddresses = options.resolveAddresses || resolveWithValidatingResolver;
         const resolved = await resolveAddresses(name);

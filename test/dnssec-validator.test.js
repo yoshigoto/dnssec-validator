@@ -860,6 +860,29 @@ test('TC付きreferralのNS一覧は不完全として扱う', async () => {
     assert.equal(result.childDelegationComplete, false);
 });
 
+test('SERVFAIL応答に含まれるNS一覧を完全な委任として扱わない', async () => {
+    let queries = 0;
+    const result = await getZoneApex('www.child.example.test', {
+        initialNameserver: '192.0.2.1',
+        queryDirectlyUDP: async () => {
+            queries++;
+            if (queries === 1) return {
+                rcode: 'SERVFAIL',
+                authorities: [{ name: 'child.example.test', type: 'NS', data: 'ns.child.example.test' }],
+                additionals: [{ name: 'ns.child.example.test', type: 'A', data: '192.0.2.2' }]
+            };
+            return {
+                rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: 'child.example.test', type: 'SOA', data: {} }]
+            };
+        }
+    });
+
+    assert.equal(result.zoneApex, 'child.example.test');
+    assert.equal(result.childDelegationComplete, false);
+});
+
 for (const scenario of [
     { label: 'in-domain AはNS順で優先', initial: ROOT_SERVER_BOOTSTRAP_IP,
         ns: ['ns2.com', 'ns1.com'], addresses: [
@@ -1163,6 +1186,28 @@ test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未
     });
     assert.equal(truncated.status, 'incomplete');
     assert.ok(truncated.servers.every(server => server.cds.status === 'error' && server.cdnskey.status === 'error'));
+});
+
+test('IP表記のNS名も検証リゾルバーで解決し、失敗時は未確認にする', async () => {
+    let resolvedName;
+    let queries = 0;
+    const result = await diagnoseProposalConsistency('example.test', null, {
+        complete: true, nameservers: ['8.8.4.4']
+    }, {
+        resolveAddresses: async name => {
+            resolvedName = name;
+            throw new Error('NS name resolution failed');
+        },
+        queryDirectlyUDP: async () => {
+            queries++;
+            return { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [] };
+        }
+    });
+
+    assert.equal(resolvedName.replace(/\.$/, ''), '8.8.4.4');
+    assert.equal(queries, 0);
+    assert.equal(result.status, 'incomplete');
+    assert.ok(result.errors.some(error => error.includes('NS name resolution failed')));
 });
 
 test('必須でない CDS ダイジェストの差分は整合性判定に使わない', async () => {
