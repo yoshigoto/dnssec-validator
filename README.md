@@ -190,7 +190,7 @@ Content-Type: application/json
 | 診断 | 設定あり | 未設定 |
 |------|----------|--------|
 | 子の1サーバーの CDS / CDNSKEY と親 DS の比較（`diagram.dsProposal.cds` / `cdnskey`） | 実施 | 同じ |
-| 親・子の NS / DS / DNSKEY のサーバー間比較（`diagram.authorityChecks`） | glue と、リゾルバーで解決した NS の A / AAAA に問い合わせ | glue と、NS ごとに自己解決した1アドレスに問い合わせ。差分は表示するが、一致は確定しない |
+| 親・子の NS / DS / DNSKEY のサーバー間比較（`diagram.authorityChecks`） | glue と、リゾルバーで解決した NS の A / AAAA に問い合わせ。解決に失敗した NS は自己解決した1アドレスも追加し、一致は確定しない | glue と、NS ごとに自己解決した1アドレスに問い合わせ。差分は表示するが、一致は確定しない |
 | 子の複数サーバー間の CDS / CDNSKEY 比較（`diagram.dsProposal.consistency`） | glue と、リゾルバーで解決した NS の A / AAAA に問い合わせ | glue のみに問い合わせ。不一致は検出するが、一致は確定しない（`incomplete`） |
 
 glue は親の追加セクションにある NS アドレスです。
