@@ -1626,8 +1626,11 @@ test('子SOA探索失敗でも残った委任NSに対して提案整合性診断
     });
 });
 
-test('親DS取得失敗でも子サーバー間の提案整合性診断を行う', async () => {
+test('親DS取得失敗でも子の提案とサーバー間の整合性を診断する', async () => {
     let observedParent;
+    let proposalArgs;
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey('child.example.test', key);
     await withValidationDependencies({
         getZoneApex: async () => ({
             zoneApex: 'child.example.test',
@@ -1642,6 +1645,17 @@ test('親DS取得失敗でも子サーバー間の提案整合性診断を行う
         }),
         getARecord: async () => '192.0.2.1',
         getResourceRecord: async () => { throw new Error('SERVFAIL'); },
+        diagnoseDsProposals: async (zone, parent, ip) => {
+            proposalArgs = { zone, parent, ip };
+            return diagnoseDsProposals(zone, parent, ip, {
+                queryDirectlyUDP: async (name, _ip, _cache, type) => ({
+                    rcode: 'NOERROR',
+                    answers: [{ name, type, data: type === 'CDS'
+                        ? Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest])
+                        : buildDnskeyFullRdata(key) }]
+                })
+            });
+        },
         diagnoseProposalConsistency: async (_zone, parent) => {
             observedParent = parent;
             return { status: 'inconsistent', servers: [], errors: [] };
@@ -1651,6 +1665,11 @@ test('親DS取得失敗でも子サーバー間の提案整合性診断を行う
         const body = JSON.parse(response.body);
         assert.equal(response.statusCode, 200);
         assert.equal(observedParent, null);
+        assert.deepEqual(proposalArgs, { zone: 'child.example.test', parent: null, ip: '192.0.2.1' });
+        assert.equal(body.diagram.dsProposal.parentDsKnown, false);
+        assert.equal(body.diagram.dsProposal.cds.status, 'unverified');
+        assert.equal(body.diagram.dsProposal.cdnskey.status, 'unverified');
+        assert.ok(body.diagram.dsProposal.notes.some(note => note.includes('親側DSを確認できない')));
         assert.equal(body.diagram.dsProposal.consistency.status, 'inconsistent');
     });
 });

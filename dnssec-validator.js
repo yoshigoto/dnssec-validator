@@ -2260,15 +2260,13 @@ app.post('/api/validate', withConcurrencyLimit(async (req, res) => {
         let childIp = '';
         if (zoneApexInfo.discoveryError) {
             diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: ['委任先の権威 SOA を取得できないため、子ゾーンの提案の取得は省略しました。'] };
-        } else if (parentDsInfo) {
+        } else {
             try {
                 childIp = await resolveNameserverAddress(zoneApexInfo.currentNs);
                 diagram.dsProposal = await diagnoseDsProposal(zoneApexInfo.zoneApex, parentDsInfo, childIp);
             } catch (err) {
                 diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: [`子ゾーンの提案を取得できませんでした: ${err.message}`] };
             }
-        } else {
-            diagram.dsProposal = { parentDs: [], cds: null, cdnskey: null, notes: ['親側DSを取得できないため、提案との差分は判定できません。'] };
         }
         try {
             const diagnoseConsistency = validationDependencies.diagnoseProposalConsistency || diagnoseProposalConsistency;
