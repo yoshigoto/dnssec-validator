@@ -359,13 +359,15 @@ function addGlueAddress(glue, name, address) {
     glue[name].push(address);
 }
 
-function collectInBailiwickGlue(nsRecords, additionals, delegatedZone) {
+function collectReferralAddresses(nsRecords, additionals, delegatedZone, serverZone) {
     const glue = {};
-    const names = nsRecords.map(record => normalizeResolverDnsName(record.data));
-    for (const record of additionals || []) {
-        if (isInBailiwickGlue(record, names, delegatedZone) && net.isIP(record.data)) {
-            addGlueAddress(glue, normalizeResolverDnsName(record.name), record.data);
-        }
+    const referral = getReferralNameserverCandidates(nsRecords, additionals || [], delegatedZone, {
+        gluePolicy: serverZone === '.' ? 'strict' : 'allow-sibling',
+        serverZone,
+        addressTypes: ['A', 'AAAA']
+    });
+    for (const record of referral.addressRecords) {
+        if (net.isIP(record.data)) addGlueAddress(glue, normalizeResolverDnsName(record.name), record.data);
     }
     return glue;
 }
@@ -386,6 +388,9 @@ async function compareAuthorityRecordSets(zoneApex, nameservers, recordType, opt
             const response = await queryUdp(zoneApex, serverIp, dnsResponseCache, recordType, { useEdns: true, dnssecOk: true });
             if (response.error) {
                 throw new Error(`${response.error}${response.detail ? ` (${response.detail})` : ''}`);
+            }
+            if (response.flags & dnsPacket.TRUNCATED_RESPONSE) {
+                throw new Error('DNS応答が切り詰められています');
             }
             if (response.rcode !== 'NOERROR') throw new Error(`応答コード: ${response.rcode || '不明'}`);
             if (options.expectAuthoritative && !(response.flags & dnsPacket.AUTHORITATIVE_ANSWER)) {
@@ -611,8 +616,10 @@ async function getZoneApex(domain, options = {}) {
                 parentDelegationComplete = childDelegationComplete;
                 parentGlue = childGlue;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
-                childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE;
-                childGlue = collectInBailiwickGlue(nsRecords, additionals, delegationZone);
+                childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE &&
+                    !(res.flags & dnsPacket.TRUNCATED_RESPONSE);
+                const referralServerZone = isRootNameserver ? '.' : (lastDelegationZone || delegationZone);
+                childGlue = collectReferralAddresses(nsRecords, additionals, delegationZone, referralServerZone);
                 lastDelegationZone = delegationZone;
                 // 委任先ゾーン内のグルーレコードを優先選択し、ホスト名解決による getARecord の循環参照を回避する。
                 // IPv4 (A) の glue を優先し、無い場合だけ IPv6 (AAAA) の glue を使う
@@ -697,10 +704,10 @@ async function getZoneApex(domain, options = {}) {
                     record.type === 'NS' && normalizeResolverDnsName(record.name) === normalizeResolverDnsName(zoneApex));
                 if (nsRecords.length === 0) continue;
                 childNameservers = [...new Map(nsRecords.map(record => [normalizeResolverDnsName(record.data), record.data])).values()].slice(0, MAX_NAMESERVERS_PER_ZONE);
-                childDelegationComplete = new Set(nsRecords.map(record => normalizeResolverDnsName(record.data))).size <= MAX_NAMESERVERS_PER_ZONE &&
-                    Boolean(response.flags & dnsPacket.AUTHORITATIVE_ANSWER) &&
-                    !(response.flags & dnsPacket.TRUNCATED_RESPONSE);
-                childGlue = collectInBailiwickGlue(nsRecords, response.additionals, zoneApex);
+                // This recovery query may return the child's apex NS RRset, not its parent's delegation NS RRset.
+                // Keep it for diagnostic queries, but never claim the delegation list is complete from child data.
+                childDelegationComplete = false;
+                childGlue = collectReferralAddresses(nsRecords, response.additionals, zoneApex, lastDelegationZone || zoneApex);
                 currentNs = childNameservers[0];
                 break;
             } catch (error) { }
@@ -1268,6 +1275,9 @@ async function diagnoseProposalConsistency(zoneApex, parentDsInfo, delegation, o
     result.servers = await mapConcurrent(targets, 8, async ({ name, ip }) => {
             const authoritativeQuery = async (...args) => {
                 const response = await queryUdp(...args);
+                if (!response.error && (response.flags & dnsPacket.TRUNCATED_RESPONSE)) {
+                    return { error: 'TRUNCATED_RESPONSE' };
+                }
                 if (!response.error && !(response.flags & dnsPacket.AUTHORITATIVE_ANSWER)) {
                     return { error: 'NOT_AUTHORITATIVE' };
                 }
