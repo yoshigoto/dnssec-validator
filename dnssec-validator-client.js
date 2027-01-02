@@ -324,6 +324,11 @@ function renderDsProposal(diagnosis) {
         if (consistency.ignoredDigestTypes?.length) addLine('整合性判定から除外した CDS digest type: ' + consistency.ignoredDigestTypes.join(', '));
         for (const server of consistency.servers || []) {
             addLine(`${server.name} (${server.ip}): CDS ${server.cds?.status || 'error'} / CDNSKEY ${server.cdnskey?.status || 'error'}`);
+            for (const [label, response] of [['CDS', server.cds], ['CDNSKEY', server.cdnskey]]) {
+                if (response?.status === 'error' && response.error) {
+                    addLine(`  ${label} error: ${response.error}`);
+                }
+            }
         }
         for (const error of consistency.errors || []) addLine(error);
     }
