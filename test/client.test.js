@@ -417,7 +417,10 @@ test('権威サーバーの一致・差分・未確認と応答失敗、CDS/CDNS
     const ds = { keyTag: 5678, algorithm: 19, digestType: 2, digest: 'cdef' };
     result.diagram.dsProposal = {
         parentDs: [ds], cds: { status: 'different', toAdd: [ds], toRemove: [ds] },
-        cdnskey: { status: 'error', error: 'SERVFAIL' }, notes: ['自動変更しません']
+        cdnskey: { status: 'error', error: 'SERVFAIL' }, notes: ['自動変更しません'],
+        consistency: { status: 'incomplete', errors: ['address lookup failed'], servers: [
+            { name: 'ns.example.test', ip: '192.0.2.53', cds: { status: 'match' }, cdnskey: { status: 'error', error: 'TRUNCATED_RESPONSE' } }
+        ] }
     };
     const ui = createUi(t, { respond: () => jsonResponse(result) });
     await ui.submit();
@@ -430,9 +433,39 @@ test('権威サーバーの一致・差分・未確認と応答失敗、CDS/CDNS
     assert.match(table.textContent, /192.0.2.53/);
     const proposal = ui.element('dsProposalContent');
     assert.equal(ui.element('dsProposal').style.display, 'block');
-    for (const text of ['親DSと差分あり', '子の提案のみ', '親の登録のみ', '取得・解析失敗 (SERVFAIL)', '自動変更しません', 'MTL-ML-DSA-44']) {
+    for (const text of ['親DSと差分あり', '子の提案のみ', '親の登録のみ', '取得・解析失敗 (SERVFAIL)', '自動変更しません', 'MTL-ML-DSA-44', '確認が不完全', 'address lookup failed', 'ns.example.test (192.0.2.53)', 'CDNSKEY error: TRUNCATED_RESPONSE']) {
         assert.ok(proposal.textContent.includes(text), text);
     }
+    assert.equal((proposal.textContent.match(/CDS\/CDNSKEY の権威サーバー間診断/g) || []).length, 1);
+});
+
+test('単一サーバーの提案が両方取得できなくても整合性診断を1回表示する', async t => {
+    const result = makeResult();
+    result.diagram.dsProposal = {
+        parentDs: [], cds: null, cdnskey: null, notes: [],
+        consistency: { status: 'incomplete', errors: ['address lookup failed'], servers: [] }
+    };
+    const ui = createUi(t, { respond: () => jsonResponse(result) });
+    await ui.submit();
+    const content = ui.element('dsProposalContent').textContent;
+    assert.equal((content.match(/CDS\/CDNSKEY の権威サーバー間診断/g) || []).length, 1);
+    assert.match(content, /address lookup failed/);
+});
+
+test('親DS未確認の提案状態を英語表示する', async t => {
+    const result = makeResult();
+    result.diagram.dsProposal = {
+        parentDs: [], parentDsKnown: false,
+        cds: { status: 'unverified', proposed: [] },
+        cdnskey: { status: 'unverified', proposed: [] },
+        notes: []
+    };
+    const ui = createUi(t, { search: '?lang=en', respond: () => jsonResponse(result) });
+    await ui.submit();
+    const content = ui.element('dsProposalContent').textContent;
+    assert.match(content, /DS registered with parent: Parent DS not checked/);
+    assert.equal((content.match(/Parent DS not checked/g) || []).length, 3);
+    assert.doesNotMatch(content, /親DS/);
 });
 
 test('アルゴリズム推奨は署名用途と検証用途を分けて表示する', async t => {

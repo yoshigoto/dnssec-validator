@@ -51,6 +51,7 @@ function translate(value) {
         ['成功 ✓', 'Passed ✓'],
         ['失敗 ✕', 'Failed ✕'],
         ['未検証', 'Not verified'],
+        ['親DS未確認', 'Parent DS not checked'],
         ['未確認', 'Not checked'],
         ['不整合', 'Inconsistent'],
         ['期限切れ', 'Expired'],
@@ -78,8 +79,15 @@ function translate(value) {
         ['提案なし', 'No proposal'],
         ['親のDS RRset全体の削除要求', 'Request to delete the entire parent DS RRset'],
         ['取得・解析失敗', 'Retrieval/parsing failed'],
+        ['不正な提案', 'Invalid proposal'],
         ['子の提案のみ', 'Proposed by child only'],
         ['親の登録のみ', 'Registered with parent only'],
+        ['CDS/CDNSKEY の権威サーバー間診断', 'CDS/CDNSKEY authoritative server diagnosis'],
+        ['応答が一致', 'Responses match'],
+        ['応答が不一致', 'Responses differ'],
+        ['確認が不完全', 'Check incomplete'],
+        ['CDS と CDNSKEY が示す鍵に差分あり', 'CDS and CDNSKEY reference different keys'],
+        ['整合性判定から除外した CDS digest type', 'CDS digest types excluded from consistency checking'],
         ['親の委任NS RRset', 'Parent delegated NS RRset'],
         ['親のDS RRset', 'Parent DS RRset'],
         ['子の権威NS RRset', 'Child authoritative NS RRset'],
@@ -296,15 +304,33 @@ function renderDsProposal(diagnosis) {
         line.textContent = sanitizeDisplayText(translate(text));
         content.appendChild(line);
     };
-    addLine('親に登録されたDS: ' + (diagnosis.parentDs.length ? diagnosis.parentDs.map(formatDs).join('、') : diagnosis.cds ? 'なし' : '未確認'));
+    addLine('親に登録されたDS: ' + (diagnosis.parentDs.length
+        ? diagnosis.parentDs.map(formatDs).join('、')
+        : diagnosis.parentDsKnown ? 'なし' : '親DS未確認'));
     for (const [label, comparison] of [['CDS', diagnosis.cds], ['CDNSKEYから算出したDS', diagnosis.cdnskey]]) {
         if (!comparison) continue;
-        const status = { match: '親DSと一致', different: '親DSと差分あり', absent: '提案なし', delete: '親のDS RRset全体の削除要求', error: '取得・解析失敗' };
+        const status = { match: '親DSと一致', different: '親DSと差分あり', unverified: '親DS未確認', absent: '提案なし', delete: '親のDS RRset全体の削除要求', invalid: '不正な提案', error: '取得・解析失敗' };
         addLine(label + ': ' + status[comparison.status] + (comparison.error ? ' (' + comparison.error + ')' : ''));
         if (comparison.status === 'different') {
             for (const record of comparison.toAdd) addLine('  子の提案のみ: ' + formatDs(record));
             for (const record of comparison.toRemove) addLine('  親の登録のみ: ' + formatDs(record));
         }
+    }
+    if (diagnosis.consistency) {
+        const consistency = diagnosis.consistency;
+        const status = { consistent: '応答が一致', inconsistent: '応答が不一致', incomplete: '確認が不完全' };
+        addLine('CDS/CDNSKEY の権威サーバー間診断: ' + status[consistency.status]);
+        if (consistency.crossTypeDifferent) addLine('CDS と CDNSKEY が示す鍵に差分あり');
+        if (consistency.ignoredDigestTypes?.length) addLine('整合性判定から除外した CDS digest type: ' + consistency.ignoredDigestTypes.join(', '));
+        for (const server of consistency.servers || []) {
+            addLine(`${server.name} (${server.ip}): CDS ${server.cds?.status || 'error'} / CDNSKEY ${server.cdnskey?.status || 'error'}`);
+            for (const [label, response] of [['CDS', server.cds], ['CDNSKEY', server.cdnskey]]) {
+                if (response?.status === 'error' && response.error) {
+                    addLine(`  ${label} error: ${response.error}`);
+                }
+            }
+        }
+        for (const error of consistency.errors || []) addLine(error);
     }
     for (const note of diagnosis.notes || []) addLine(note);
 }

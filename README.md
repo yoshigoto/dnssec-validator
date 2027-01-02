@@ -181,13 +181,17 @@ Content-Type: application/json
 
 `success` は `secure` の場合のみ `true` です。親 DS と子 DNSKEY の一致だけでなく、対象レコードの署名または不在証明まで検証した結果を表します。
 
-`diagram.authorityChecks` には、親側の NS / DS と子側の NS / DNSKEY について、権威サーバー間の応答比較が含まれます。問い合わせに失敗したサーバーは、RRset の差分とは分けて記録します。`diagram.dsProposal` には、親の DS と子の CDS / CDNSKEY から算出した提案との差分が含まれます。各提案の状態は `match`、`different`、`delete`、`absent`、`error` のいずれかです。提案を取得できない場合は `null` になることがあります。
+`diagram.authorityChecks` には、親側の NS / DS と子側の NS / DNSKEY について、権威サーバー間の応答比較が含まれます。問い合わせに失敗したサーバーは、RRset の差分とは分けて記録します。`diagram.dsProposal` には、親の DS と子の CDS / CDNSKEY から算出した提案との差分が含まれます。各提案の状態は `match`、`different`、`unverified`、`delete`、`absent`、`invalid`、`error` のいずれかです。親DSが取得できない場合も子側の提案整合性は診断し、親DSとの差分だけを `unverified` と表示します。削除要求と他レコードの混在は `invalid` です。提案を取得できない場合は `null` になることがあります。
+
+`DNSSEC_VALIDATOR_VALIDATING_RESOLVER=127.0.0.1:53` のように DNSSEC 検証済みのローカル再帰リゾルバーを設定すると、委任 NS の A / AAAA と親の追加セクションにある NS アドレスを使い、各アドレスの CDS / CDNSKEY 応答を比較します。親・子の NS / DS / DNSKEY 比較にも同じアドレス解決を使います。`::1` や `[::1]:53` も指定できます。ローカルリゾルバー自体の DNSSEC 検証設定は管理者が保証してください。未設定、名前解決・問い合わせ失敗、探索上限到達時は一致を確定しません。この診断は提案レコードや委任情報の署名、完全な信頼の連鎖を検証するものではありません。ローカルリゾルバーへの解決要求は既存の権威 DNS 向け送信予算とは別で、1検証中は同一 NS の A / AAAA 解決結果を共有します。
+
+同一サーバーの CDS と CDNSKEY も SHA-256 の DS に変換して照合し、示す鍵が異なる場合は不一致とします。整合性判定では IANA の DS Digest Algorithms レジストリの `Implement for DNSSEC Delegation` が `MUST` の種別のみを対象とします（現在は SHA-256、変更時は実装の更新が必要です）。その他の CDS は親 DS との差分表示には含めますが、整合性判定から除外した種別を表示します。
 
 CDNSKEY から DS 候補を算出するときは SHA-256 を使い、親 DS に SHA-384 がある場合は SHA-384 も比較します。SHA-1 は RFC 9904 で新しい委任 DS への使用が禁止されているため候補に含めません。公開された CDS は内容を変更せず比較し、SHA-1 が含まれる場合は注意を表示します。
 
 入力不備は HTTP `400`、レート制限超過または同じクライアントからの同時検証数超過は `429`、サーバー全体の同時実行数超過は `503`、予期しないサーバーエラーは `500` です。`429` と `503` には `Retry-After` ヘッダーが付きます。`500` の詳細はレスポンスに含めず、サーバーログに記録します。検証が25秒を超えるとタイムアウト結果を返し、それ以降の DNS 問い合わせを中断します。
 
-1 回の検証につき DNS メッセージの送信は最大 1000 回です。ゾーン探索、権威サーバー比較、DS / DNSKEY / 署名対象レコード取得、入れ子の NS 自己解決で `dns-self-resolver` の同じ `queryBudget` を共有し、EDNS / 0x20 再送と TCP フォールバックも数えます。キャッシュ利用と同一検証内で合流した問い合わせの重複は数えません。1001 回目の送信は拒否し、API は HTTP `200` で `success: false`、`error: 'QUERY_LIMIT_EXCEEDED'`、`queryLimitExceeded: true`、`status: 'indeterminate'` を返して、不完全な検証を Secure / Insecure / Bogus と判定しません。バイト数や OS による TCP 再送を制限するものではなく、既存の25秒・同時実行数・探索量・暗号処理量の制限は維持します。
+1 回の検証につき、ローカルリゾルバー以外への DNS メッセージの送信は最大 1000 回です。ゾーン探索、権威サーバー比較、DS / DNSKEY / 署名対象レコード取得、入れ子の NS 自己解決で `dns-self-resolver` の同じ `queryBudget` を共有し、EDNS / 0x20 再送と TCP フォールバックも数えます。キャッシュ利用と同一検証内で合流した問い合わせの重複は数えません。1001 回目の送信は拒否し、API は HTTP `200` で `success: false`、`error: 'QUERY_LIMIT_EXCEEDED'`、`queryLimitExceeded: true`、`status: 'indeterminate'` を返して、不完全な検証を Secure / Insecure / Bogus と判定しません。バイト数や OS による TCP 再送を制限するものではなく、既存の25秒・同時実行数・探索量・暗号処理量の制限は維持します。
 
 ## 検証方式
 
@@ -220,7 +224,7 @@ RFC 9904 では RSASHA1、RSASHA1-NSEC3-SHA1、RSASHA512 は署名用途で非�
 - 問い合わせ先がプライベート、ループバック、リンクローカル、CGNAT、ドキュメント用、マルチキャストなどの内部・特殊用途アドレスの場合、DNS 問い合わせを送信しません（DNS 経由の SSRF 対策）。
 - 宛先判定は `dns-self-resolver` の `isPublicDnsServerAddress` を選択し、委任チェッカーと共通化しています。IPv6 は `2000::/3` 内に限定し、Teredo、ベンチマーク、ORCHID / ORCHIDv2、文書用、6to4 の範囲と `%` 付きアドレスを拒否します。従来の除外リスト方式より許可範囲を狭めています。入れ子の NS 名前解決と TCP 再試行にも同じ制限を適用します。
 - RFC 9276 に従い、反復回数が150を超える NSEC3 は不在証明に使いません。1回の解析で計算する NSEC3 ハッシュの数にも上限を設けています。
-- KeyTrap などの CPU 枯渇攻撃に備え、処理件数に上限を設けています。DNSKEY RRset は32件、DS RRset は16件、1つの RRset で検証する RRSIG は8件、NSEC / NSEC3 は32件、NS 名は1ゾーンあたり16件までです。RSA 鍵は4096ビットまでで、公開指数の長さにも上限があります。MTL の認証パスは64段、応答内で共有する署名済みラダー候補は32件までです。
+- KeyTrap などの CPU 枯渇攻撃に備え、処理件数に上限を設けています。DNSKEY / CDNSKEY RRset は32件、DS / CDS RRset は16件、1つの RRset で検証する RRSIG は8件、NSEC / NSEC3 は32件、NS 名は1ゾーンあたり16件までです。RSA 鍵は4096ビットまでで、公開指数の長さにも上限があります。MTL の認証パスは64段、応答内で共有する署名済みラダー候補は32件までです。
 
 この検証は、親ゾーンの DNSKEY を DS の署名検証に使いますが、その DNSKEY をルートのトラストアンカーまで遡って検証するものではありません。結果は「親と子の委任関係が DNSSEC として整合しているか」の診断です。経路上の攻撃者が親側の応答まで偽装する場合には、完全な検証済みリゾルバー（`delv` など）の結果と併せて確認してください。
 

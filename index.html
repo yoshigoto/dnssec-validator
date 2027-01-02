@@ -137,7 +137,7 @@
             <div class="legend" data-en="The arrow label shows the result of verifying the hash between the parent and child zones.">矢印のラベルは、親と子の関係に対するハッシュ値検証の結果です。</div>
             <section id="authorityChecks" class="authority-checks" aria-live="polite">
                 <h2 data-en="Compare authoritative server responses">権威サーバー間の応答比較</h2>
-                <p data-en="Compares the parent's delegated NS/DS and the child's authoritative NS/DNSKEY. RRSIG records are not compared.">親の委任 NS/DS と子の権威 NS/DNSKEY を比較します。RRSIG はこの表の比較対象外です。</p>
+                <p data-en="Compares the parent's delegated NS/DS and the child's authoritative NS/DNSKEY at all discovered addresses. Without a local validating resolver the comparison is incomplete. RRSIG records are not compared.">親の委任 NS/DS と子の権威 NS/DNSKEY を取得できた各アドレスで比較します。ローカル検証リゾルバーが未設定の場合は不完全な比較です。RRSIG はこの表の比較対象外です。</p>
                 <div class="authority-table-wrap">
                     <table>
                         <caption class="visually-hidden" data-en="Authoritative server response comparison">権威サーバー応答の比較</caption>
@@ -151,6 +151,7 @@
                 <div id="dsProposalContent"></div>
                 <ul>
                     <li data-en="This diagnosis uses records retrieved from one parent and one child authoritative server found during zone-apex discovery.">ゾーン頂点の探索で見つけた親側・子側それぞれ 1台の権威サーバーから取得したレコードによる診断です。</li>
+                    <li data-en="The separate server consistency check requires a configured local DNSSEC-validating resolver; incomplete checks do not establish consistency.">別途行う権威サーバー間の一致確認には DNSSEC 検証済みローカルリゾルバーの設定が必要です。確認が不完全な場合、一致を確定できません。</li>
                     <li data-en="This tool does not automatically change the parent or verify the signatures or trust of proposed records.">親側での自動変更や提案レコードの署名・信頼の検証は行いません。</li>
                     <li>
                         <span data-en="For a key rollover, verify the following:">鍵ロールオーバーでは、以下を確認してください。</span>

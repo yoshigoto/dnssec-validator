@@ -21,6 +21,7 @@ import {
     getResourceRecord,
     compareAuthorityRecordSets,
     diagnoseDsProposals,
+    diagnoseProposalConsistency,
     verifyDnskeyWithDs,
     verifyRecordRrsig,
     isZoneSigningKey,
@@ -811,6 +812,77 @@ test('ルート referral の TLD glue を使って次の権威サーバーへ進
     assert.equal(result.zoneApex, 'com');
 });
 
+test('ルート referral の例外アドレスも診断用に保持する', async () => {
+    const result = await getZoneApex('com', {
+        queryDirectlyUDP: async (_domain, serverIp) => serverIp === ROOT_SERVER_BOOTSTRAP_IP
+            ? {
+                rcode: 'NOERROR',
+                flags: 0,
+                authorities: [{ name: 'com', type: 'NS', data: 'ns.external.test' }],
+                additionals: [{ name: 'ns.external.test', type: 'A', data: '192.0.2.53' }]
+            }
+            : {
+                rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: 'com', type: 'SOA', data: {} }]
+            }
+    });
+
+    assert.deepEqual(result.childGlue, { 'ns.external.test': ['192.0.2.53'] });
+});
+
+test('TC付きreferralのNS一覧は不完全として扱う', async () => {
+    let queries = 0;
+    const result = await getZoneApex('www.child.example.test', {
+        initialNameserver: '192.0.2.1',
+        queryDirectlyUDP: async () => {
+            queries++;
+            if (queries === 1) return {
+                rcode: 'NOERROR',
+                authorities: [{ name: 'example.test', type: 'NS', data: 'ns.example.test' }],
+                additionals: [{ name: 'ns.example.test', type: 'A', data: '192.0.2.2' }]
+            };
+            if (queries === 2) return {
+                rcode: 'NOERROR',
+                flags: dnsPacket.TRUNCATED_RESPONSE,
+                authorities: [{ name: 'child.example.test', type: 'NS', data: 'ns.child.example.test' }],
+                additionals: [{ name: 'ns.child.example.test', type: 'A', data: '192.0.2.3' }]
+            };
+            return {
+                rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: 'child.example.test', type: 'SOA', data: {} }]
+            };
+        }
+    });
+
+    assert.equal(result.zoneApex, 'child.example.test');
+    assert.equal(result.childDelegationComplete, false);
+});
+
+test('SERVFAIL応答に含まれるNS一覧を完全な委任として扱わない', async () => {
+    let queries = 0;
+    const result = await getZoneApex('www.child.example.test', {
+        initialNameserver: '192.0.2.1',
+        queryDirectlyUDP: async () => {
+            queries++;
+            if (queries === 1) return {
+                rcode: 'SERVFAIL',
+                authorities: [{ name: 'child.example.test', type: 'NS', data: 'ns.child.example.test' }],
+                additionals: [{ name: 'ns.child.example.test', type: 'A', data: '192.0.2.2' }]
+            };
+            return {
+                rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: 'child.example.test', type: 'SOA', data: {} }]
+            };
+        }
+    });
+
+    assert.equal(result.zoneApex, 'child.example.test');
+    assert.equal(result.childDelegationComplete, false);
+});
+
 for (const scenario of [
     { label: 'in-domain AはNS順で優先', initial: ROOT_SERVER_BOOTSTRAP_IP,
         ns: ['ns2.com', 'ns1.com'], addresses: [
@@ -972,17 +1044,51 @@ test('提案なし・削除シグナル・問い合わせ失敗を区別する',
             ]
         })
     });
-    assert.notEqual(mixed.cds.status, 'delete');
-    assert.notEqual(mixed.cdnskey.status, 'delete');
+    assert.equal(mixed.cds.status, 'invalid');
+    assert.equal(mixed.cdnskey.status, 'invalid');
     const failed = await diagnoseDsProposals(domain, parent, '192.0.2.1', {
         queryDirectlyUDP: async (name, ip, cache, type) => type === 'CDS' ? { error: 'TIMEOUT' } : { rcode: 'SERVFAIL' }
     });
     assert.equal(failed.cds.status, 'error');
     assert.equal(failed.cdnskey.status, 'error');
+    let unknownParentQueries = 0;
     const unknownParent = await diagnoseDsProposals(domain, null, '192.0.2.1', {
-        queryDirectlyUDP: async () => { throw new Error('問い合わせてはいけません'); }
+        queryDirectlyUDP: async (name, ip, cache, type) => {
+            unknownParentQueries++;
+            return { rcode: 'NOERROR', answers: [{ name, type, data: type === 'CDS'
+                ? Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest])
+                : buildDnskeyFullRdata(makeDnskeyData()) }] };
+        }
     });
-    assert.equal(unknownParent.cds, null);
+    assert.equal(unknownParent.parentDsKnown, false);
+    assert.equal(unknownParent.cds.status, 'unverified');
+    assert.equal(unknownParent.cdnskey.status, 'unverified');
+    assert.equal(unknownParentQueries, 2);
+});
+
+test('削除要求と不在・更新・他レコードの混在を不一致と判定する', async () => {
+    const name = 'example.test';
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey(name, key);
+    const parent = { rcode: 'NOERROR', resourceRecords: [{ name, data: ds }] };
+    const delegation = { complete: true, nameservers: ['ns.example.test'] };
+    const cds = Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest]);
+    const deletes = { CDS: Buffer.alloc(5), CDNSKEY: Buffer.from([0, 0, 3, 0, 0]) };
+    const updates = { CDS: cds, CDNSKEY: buildDnskeyFullRdata(key) };
+    const run = async makeRecords => diagnoseProposalConsistency(name, parent, delegation, {
+        resolveAddresses: async () => ['192.0.2.1', '192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+            answers: makeRecords(ip, type).map(data => ({ name: domain, type, data })),
+            authorities: [{ name: domain, type: 'SOA', data: {} }]
+        })
+    });
+    assert.equal((await run((ip, type) => [deletes[type]])).status, 'consistent');
+    assert.equal((await run((ip, type) => [deletes[type], deletes[type]])).status, 'consistent');
+    assert.equal((await run((ip, type) => ip.endsWith('.1') ? [deletes[type]] : [])).status, 'inconsistent');
+    assert.equal((await run((ip, type) => ip.endsWith('.1') ? [deletes[type]] : [updates[type]])).status, 'inconsistent');
+    assert.equal((await run((ip, type) => type === 'CDS' ? [deletes[type]] : [])).status, 'inconsistent');
+    assert.equal((await run((ip, type) => [deletes[type], updates[type]])).status, 'inconsistent');
 });
 
 test('CDSとCDNSKEYの順序が異なっても提案の不一致としない', async () => {
@@ -1003,9 +1109,133 @@ test('CDSとCDNSKEYの順序が異なっても提案の不一致としない', a
     assert.deepEqual(result.notes, []);
 });
 
+test('CDS/CDNSKEYを委任NSの全アドレスとglueで比較し、失敗を未確認にする', async () => {
+    const name = 'example.test';
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey(name, key);
+    const parent = { rcode: 'NOERROR', resourceRecords: [{ name, data: ds }] };
+    const cds = Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest]);
+    const delegation = { complete: true, nameservers: ['ns1.example.test', 'ns2.example.test'],
+        glue: { 'ns1.example.test': ['192.0.2.3'] } };
+    const queried = [];
+    const options = {
+        resolveAddresses: async ns => ns.startsWith('ns1') ? ['192.0.2.1', '2001:db8::1'] : ['192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => {
+            queried.push(`${ip}/${type}`);
+            return { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(key) }] };
+        }
+    };
+    const matching = await diagnoseProposalConsistency(name, parent, delegation, options);
+    assert.equal(matching.status, 'consistent');
+    assert.equal(matching.crossTypeDifferent, false);
+    assert.equal(matching.servers.length, 4);
+    assert.equal(queried.length, 8);
+    assert.ok(queried.includes('192.0.2.3/CDS'));
+    const failed = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (...args) => args[1] === '192.0.2.2' ? { error: 'TIMEOUT' } : options.queryDirectlyUDP(...args)
+    });
+    assert.equal(failed.status, 'incomplete');
+    const different = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (...args) => args[1] === '192.0.2.2'
+            ? { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [], authorities: [{ name, type: 'SOA', data: {} }] }
+            : options.queryDirectlyUDP(...args)
+    });
+    assert.equal(different.status, 'inconsistent');
+    const invalidNodata = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [] })
+    });
+    assert.equal(invalidNodata.status, 'incomplete');
+    const otherKey = { ...key, key: Buffer.from('different-public-key') };
+    const crossType = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+            answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(otherKey) }]
+        })
+    });
+    assert.equal(crossType.status, 'inconsistent');
+    assert.equal(crossType.crossTypeDifferent, true);
+    const splitResponses = await diagnoseProposalConsistency(name, parent, {
+        complete: true, nameservers: ['ns1.example.test', 'ns2.example.test']
+    }, {
+        resolveAddresses: async ns => [ns.startsWith('ns1') ? '192.0.2.1' : '192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => {
+            if ((ip.endsWith('.1') && type === 'CDNSKEY') || (ip.endsWith('.2') && type === 'CDS')) return { error: 'TIMEOUT' };
+            return { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(otherKey) }] };
+        }
+    });
+    assert.equal(splitResponses.status, 'inconsistent');
+    assert.equal(splitResponses.crossTypeDifferent, true);
+    assert.ok(splitResponses.errors.length);
+    const unresolved = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options, resolveAddresses: async () => { throw new Error('address lookup failed'); }
+    });
+    assert.equal(unresolved.status, 'incomplete');
+    const truncated = await diagnoseProposalConsistency(name, parent, delegation, {
+        ...options,
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR',
+            flags: dnsPacket.AUTHORITATIVE_ANSWER | dnsPacket.TRUNCATED_RESPONSE,
+            answers: [{ name: domain, type, data: type === 'CDS' ? cds : buildDnskeyFullRdata(key) }]
+        })
+    });
+    assert.equal(truncated.status, 'incomplete');
+    assert.ok(truncated.servers.every(server => server.cds.status === 'error' && server.cdnskey.status === 'error'));
+});
+
+test('IP表記のNS名も検証リゾルバーで解決し、失敗時は未確認にする', async () => {
+    let resolvedName;
+    let queries = 0;
+    const result = await diagnoseProposalConsistency('example.test', null, {
+        complete: true, nameservers: ['8.8.4.4']
+    }, {
+        resolveAddresses: async name => {
+            resolvedName = name;
+            throw new Error('NS name resolution failed');
+        },
+        queryDirectlyUDP: async () => {
+            queries++;
+            return { rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, answers: [] };
+        }
+    });
+
+    assert.equal(resolvedName.replace(/\.$/, ''), '8.8.4.4');
+    assert.equal(queries, 0);
+    assert.equal(result.status, 'incomplete');
+    assert.ok(result.errors.some(error => error.includes('NS name resolution failed')));
+});
+
+test('必須でない CDS ダイジェストの差分は整合性判定に使わない', async () => {
+    const name = 'example.test';
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey(name, key);
+    const optional = makeDsForDnskey(name, key, 4);
+    const wire = data => Buffer.concat([Buffer.from([data.keyTag >> 8, data.keyTag & 255, data.algorithm, data.digestType]), data.digest]);
+    const parent = { rcode: 'NOERROR', resourceRecords: [{ name, data: ds }, { name, data: optional }] };
+    const result = await diagnoseProposalConsistency(name, parent, {
+        complete: true, nameservers: ['ns.example.test']
+    }, {
+        resolveAddresses: async () => ['192.0.2.1', '192.0.2.2'],
+        queryDirectlyUDP: async (domain, ip, cache, type) => ({
+            rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER,
+            answers: (type === 'CDNSKEY' ? [buildDnskeyFullRdata(key)] :
+                ip.endsWith('.1') ? [wire(ds), wire(optional)] : [wire(ds)])
+                .map(data => ({ name: domain, type, data }))
+        })
+    });
+    assert.equal(result.status, 'consistent');
+    assert.equal(result.crossTypeDifferent, false);
+    assert.deepEqual(result.ignoredDigestTypes, [4]);
+});
+
 test('権威サーバー間のNS RRsetを順序に依存せず比較する', async () => {
     const result = await compareAuthorityRecordSets('child.example.test', ['ns1.test', 'ns2.test'], 'NS', {
-        resolveHostnameIPv4Self: async hostname => hostname === 'ns1.test' ? '192.0.2.1' : '192.0.2.2',
+        resolveAddresses: async hostname => hostname === 'ns1.test' ? ['192.0.2.1', '2001:db8::1'] : ['192.0.2.2'],
         queryDirectlyUDP: async (domain, serverIp, cache, type, queryOptions) => {
             assert.equal(domain, 'child.example.test');
             assert.equal(type, 'NS');
@@ -1025,15 +1255,15 @@ test('権威サーバー間のNS RRsetを順序に依存せず比較する', asy
     assert.equal(result.complete, true);
     assert.equal(result.consistent, true);
     assert.equal(result.hasDifferences, false);
-    assert.deepEqual(result.servers.map(server => server.recordCount), [2, 2]);
+    assert.deepEqual(result.servers.map(server => server.recordCount), [2, 2, 2]);
 });
 
 test('権威サーバー間のDS差分と問い合わせ失敗を報告する', async () => {
     const result = await compareAuthorityRecordSets('child.example.test', ['ns1.test', 'ns2.test', 'ns3.test'], 'DS', {
-        resolveHostnameIPv4Self: async hostname => ({
-            'ns1.test': '192.0.2.1',
-            'ns2.test': '192.0.2.2',
-            'ns3.test': '192.0.2.3'
+        resolveAddresses: async hostname => ({
+            'ns1.test': ['192.0.2.1'],
+            'ns2.test': ['192.0.2.2'],
+            'ns3.test': ['192.0.2.3']
         })[hostname],
         queryDirectlyUDP: async (domain, serverIp) => {
             if (serverIp === '192.0.2.3') return { error: 'TIMEOUT' };
@@ -1053,6 +1283,141 @@ test('権威サーバー間のDS差分と問い合わせ失敗を報告する', 
     assert.equal(result.consistent, false);
     assert.equal(result.hasDifferences, true);
     assert.deepEqual(result.servers.map(server => server.status), ['ok', 'ok', 'error']);
+});
+
+test('権威比較はアドレス取得失敗やNS上限を全台一致にしない', async () => {
+    const queryDirectlyUDP = async () => ({ rcode: 'NOERROR', answers: [] });
+    const failed = await compareAuthorityRecordSets('example.test', ['ns1.test'], 'DS', {
+        resolveAddresses: async () => { throw new Error('address lookup failed'); },
+        resolveHostnameIPv4Self: async () => '192.0.2.1',
+        queryDirectlyUDP
+    });
+    assert.equal(failed.complete, false);
+    assert.equal(failed.consistent, false);
+    assert.ok(failed.servers.some(server => server.status === 'ok'));
+    assert.ok(failed.servers.some(server => server.error === 'address lookup failed'));
+    const partial = await compareAuthorityRecordSets('example.test', ['ns1.test'], 'DS', {
+        resolveAddresses: async () => {
+            const error = new Error('AAAA lookup failed');
+            error.addresses = ['192.0.2.2'];
+            throw error;
+        },
+        resolveHostnameIPv4Self: async () => '192.0.2.1',
+        queryDirectlyUDP
+    });
+    assert.equal(partial.complete, false);
+    assert.ok(partial.servers.some(server => server.ip === '192.0.2.2' && server.status === 'ok'));
+    const truncated = await compareAuthorityRecordSets('example.test', ['ns1.test'], 'DS', {
+        nameserversComplete: false, resolveAddresses: async () => ['192.0.2.1'], queryDirectlyUDP
+    });
+    assert.equal(truncated.complete, false);
+    assert.equal(truncated.consistent, false);
+});
+
+test('NS名がObjectの継承プロパティと衝突してもglue比較を継続する', async () => {
+    let queried;
+    const result = await compareAuthorityRecordSets('example.test', ['constructor'], 'DS', {
+        glue: {},
+        resolveAddresses: async name => {
+            assert.equal(name, 'constructor');
+            return ['192.0.2.1'];
+        },
+        queryDirectlyUDP: async (_zone, ip) => {
+            queried = ip;
+            return { rcode: 'NOERROR', answers: [{ name: 'example.test', type: 'DS', data: {
+                keyTag: 1234, algorithm: 8, digestType: 2, digest: Buffer.alloc(32, 1)
+            } }] };
+        }
+    });
+    assert.equal(queried, '192.0.2.1');
+    assert.equal(result.complete, true);
+    assert.equal(result.consistent, true);
+});
+
+test('親権威比較では保持した親glueと検証リゾルバーの全アドレスへ問い合わせる', async () => {
+    const queried = [];
+    const result = await compareAuthorityRecordSets('child.example.test', ['ns.parent.test'], 'DS', {
+        glue: { 'ns.parent.test': ['192.0.2.1'] },
+        resolveAddresses: async () => ['192.0.2.2'],
+        queryDirectlyUDP: async (name, ip) => {
+            queried.push(ip);
+            return { rcode: 'NOERROR', answers: [{ name, type: 'DS', data: {
+                keyTag: 1234, algorithm: 8, digestType: 2, digest: Buffer.alloc(32, 1)
+            } }] };
+        }
+    });
+    assert.deepEqual(queried.sort(), ['192.0.2.1', '192.0.2.2']);
+    assert.equal(result.complete, true);
+    assert.equal(result.consistent, true);
+});
+
+test('同一NSの別アドレス間の差分とDNSエラーを検出する', async () => {
+    const result = await compareAuthorityRecordSets('example.test', ['ns.example.test'], 'DS', {
+        resolveAddresses: async () => ['192.0.2.1', '192.0.2.2', '2001:db8::1'],
+        queryDirectlyUDP: async (name, ip) => ip === '2001:db8::1' ? { rcode: 'SERVFAIL' } : ({
+            rcode: 'NOERROR',
+            answers: [{ name, type: 'DS', data: {
+                keyTag: 1234, algorithm: 8, digestType: 2, digest: Buffer.alloc(32, ip.endsWith('.1') ? 1 : 2)
+            } }]
+        })
+    });
+    assert.equal(result.hasDifferences, true);
+    assert.equal(result.complete, false);
+    assert.equal(result.consistent, false);
+    assert.ok(result.servers.some(server => server.ip === '2001:db8::1' && server.status === 'error'));
+});
+
+test('権威応答が必要な比較では非権威応答を未確認にする', async () => {
+    const result = await compareAuthorityRecordSets('example.test', ['ns.example.test'], 'DNSKEY', {
+        expectAuthoritative: true,
+        resolveAddresses: async () => ['192.0.2.1'],
+        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', flags: 0, answers: [] })
+    });
+    assert.equal(result.complete, false);
+    assert.equal(result.servers[0].status, 'error');
+});
+
+test('TC付きの権威比較応答を拒否する', async () => {
+    const result = await compareAuthorityRecordSets('example.test', ['ns.example.test'], 'DNSKEY', {
+        expectAuthoritative: true,
+        resolveAddresses: async () => ['192.0.2.1'],
+        queryDirectlyUDP: async () => ({
+            rcode: 'NOERROR',
+            flags: dnsPacket.AUTHORITATIVE_ANSWER | dnsPacket.TRUNCATED_RESPONSE,
+            answers: [{ name: 'example.test', type: 'DNSKEY', data: Buffer.from([1, 2, 3]) }]
+        })
+    });
+    assert.equal(result.complete, false);
+    assert.equal(result.servers[0].status, 'error');
+    assert.match(result.servers[0].error, /切り詰め/);
+});
+
+test('空の権威NS RRsetと適切なSOAがないDS/DNSKEY不在応答を拒否する', async () => {
+    const check = (type, response) => compareAuthorityRecordSets('child.example.test', ['ns.example.test'], type, {
+        expectAuthoritative: true,
+        resolveAddresses: async () => ['192.0.2.1'],
+        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', flags: dnsPacket.AUTHORITATIVE_ANSWER, ...response })
+    });
+    const emptyNs = await check('NS', { answers: [] });
+    assert.equal(emptyNs.complete, false);
+    assert.equal(emptyNs.servers[0].status, 'error');
+    const noSoaDs = await check('DS', { answers: [] });
+    assert.equal(noSoaDs.complete, false);
+    assert.match(noSoaDs.servers[0].error, /SOA/);
+    const wrongSoaDnskey = await check('DNSKEY', {
+        answers: [], authorities: [{ name: 'example.test', type: 'SOA', data: {} }]
+    });
+    assert.equal(wrongSoaDnskey.complete, false);
+    const validNoDs = await check('DS', {
+        answers: [], authorities: [{ name: 'example.test', type: 'SOA', data: {} }]
+    });
+    assert.equal(validNoDs.complete, true);
+    assert.equal(validNoDs.consistent, true);
+    const validNoDnskey = await check('DNSKEY', {
+        answers: [], authorities: [{ name: 'child.example.test', type: 'SOA', data: {} }]
+    });
+    assert.equal(validNoDnskey.complete, true);
+    assert.equal(validNoDnskey.consistent, true);
 });
 
 test('out-of-bailiwick の参照アドレスは使わず NS 名を自己解決する', async () => {
@@ -1128,14 +1493,16 @@ test('委任先が同じ IP アドレスの場合も親子同居として探索�
 
 test('親子ゾーンの NS RRset を委任応答から個別に保持する', async () => {
     const responses = [
-        { rcode: 'NOERROR', authorities: [{ name: 'parent.test', type: 'NS', data: 'ns1.parent.test', ttl: 300 }] },
-        { rcode: 'NOERROR', authorities: [{ name: 'child.parent.test', type: 'NS', data: 'ns1.child.test', ttl: 300 }, { name: 'child.parent.test', type: 'NS', data: 'ns2.child.test', ttl: 300 }] },
+        { rcode: 'NOERROR', authorities: [{ name: 'parent.test', type: 'NS', data: 'ns1.parent.test', ttl: 300 }],
+            additionals: [{ name: 'ns1.parent.test', type: 'A', data: '192.0.2.2' }] },
+        { rcode: 'NOERROR', authorities: [{ name: 'child.parent.test', type: 'NS', data: 'ns1.child.parent.test', ttl: 300 }, { name: 'child.parent.test', type: 'NS', data: 'ns2.child.parent.test', ttl: 300 }],
+            additionals: [{ name: 'ns1.child.parent.test', type: 'A', data: '192.0.2.3' }] },
         {
             rcode: 'NOERROR',
             flags: dnsPacket.AUTHORITATIVE_ANSWER,
             answers: [{
                 name: 'child.parent.test', type: 'SOA',
-                data: { mname: 'ns1.child.test', rname: 'hostmaster.child.parent.test', serial: 1, refresh: 3600, retry: 600, expire: 86400, minimum: 300 }
+                data: { mname: 'ns1.child.parent.test', rname: 'hostmaster.child.parent.test', serial: 1, refresh: 3600, retry: 600, expire: 86400, minimum: 300 }
             }]
         }
     ];
@@ -1143,13 +1510,50 @@ test('親子ゾーンの NS RRset を委任応答から個別に保持する', a
         initialNameserver: '192.0.2.1',
         resolveHostnameIPv4Self: async hostname => ({
             'ns1.parent.test': '192.0.2.2',
-            'ns1.child.test': '192.0.2.3'
+            'ns1.child.parent.test': '192.0.2.3'
         })[hostname] || null,
         queryDirectlyUDP: async () => responses.shift()
     });
 
     assert.deepEqual(result.parentNameservers, ['ns1.parent.test']);
-    assert.deepEqual(result.childNameservers, ['ns1.child.test', 'ns2.child.test']);
+    assert.deepEqual(result.parentGlue, { 'ns1.parent.test': ['192.0.2.2'] });
+    assert.deepEqual(result.childNameservers, ['ns1.child.parent.test', 'ns2.child.parent.test']);
+    assert.deepEqual(result.childGlue, { 'ns1.child.parent.test': ['192.0.2.3'] });
+});
+
+test('親ゾーン内のsibling glueを診断用に保持する', async () => {
+    let queries = 0;
+    const result = await getZoneApex('www.child.example.test', {
+        initialNameserver: '192.0.2.1',
+        resolveHostnameIPv4Self: async hostname => ({
+            'ns.example.test': '192.0.2.2',
+            'ns.child.example.test': '192.0.2.3'
+        })[hostname] || null,
+        queryDirectlyUDP: async () => {
+            queries++;
+            if (queries === 1) return {
+                rcode: 'NOERROR',
+                authorities: [{ name: 'example.test', type: 'NS', data: 'ns.example.test' }],
+                additionals: [{ name: 'ns.example.test', type: 'A', data: '192.0.2.2' }]
+            };
+            if (queries === 2) return {
+                rcode: 'NOERROR',
+                authorities: [
+                    { name: 'child.example.test', type: 'NS', data: 'ns.child.example.test' },
+                    { name: 'child.example.test', type: 'NS', data: 'ns.sibling.example.test' }
+                ],
+                additionals: [{ name: 'ns.child.example.test', type: 'A', data: '192.0.2.3' },
+                    { name: 'ns.sibling.example.test', type: 'A', data: '192.0.2.4' }]
+            };
+            return {
+                rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
+                answers: [{ name: 'child.example.test', type: 'SOA', data: {} }]
+            };
+        }
+    });
+
+    assert.deepEqual(result.childGlue, { 'ns.child.example.test': ['192.0.2.3'], 'ns.sibling.example.test': ['192.0.2.4'] });
 });
 
 test('委任先のSOAが得られなくても委任点と親サーバーを保持する', async () => {
@@ -1185,6 +1589,91 @@ test('委任先のSOAが得られなくても委任点と親サーバーを保�
     }
 });
 
+test('子SOA探索失敗でも残った委任NSに対して提案整合性診断を行う', async () => {
+    let observed;
+    await withValidationDependencies({
+        getZoneApex: async () => ({
+            zoneApex: 'unsigned.example.test',
+            parentNs: 'ns.example.test',
+            parentNameservers: ['ns.example.test'],
+            parentDelegationComplete: true,
+            parentGlue: {},
+            currentNs: 'ns1.unsigned.example.test',
+            childNameservers: ['ns1.unsigned.example.test', 'ns2.unsigned.example.test'],
+            childGlue: { 'ns1.unsigned.example.test': ['192.0.2.10'], 'ns2.unsigned.example.test': ['192.0.2.11'] },
+            childDelegationComplete: true,
+            discoveryError: 'child SOA unavailable'
+        }),
+        getARecord: async () => '192.0.2.1',
+        getResourceRecord: async (_zone, _ip, type) => {
+            assert.equal(type, 'DS');
+            return { rcode: 'NOERROR', resourceRecords: [], denialRecords: [], denialRrsigRecords: [] };
+        },
+        diagnoseProposalConsistency: async (_zone, _parent, delegation) => {
+            observed = delegation;
+            return { status: 'consistent', servers: [], errors: [] };
+        }
+    }, async server => {
+        const response = await postValidate(server, 'unsigned.example.test', '198.51.100.70');
+        const body = JSON.parse(response.body);
+        assert.equal(response.statusCode, 200);
+        assert.equal(body.diagram.dsProposal.consistency.status, 'consistent');
+        assert.deepEqual(observed, {
+            nameservers: ['ns1.unsigned.example.test', 'ns2.unsigned.example.test'],
+            glue: { 'ns1.unsigned.example.test': ['192.0.2.10'], 'ns2.unsigned.example.test': ['192.0.2.11'] },
+            complete: true
+        });
+    });
+});
+
+test('親DS取得失敗でも子の提案とサーバー間の整合性を診断する', async () => {
+    let observedParent;
+    let proposalArgs;
+    const key = makeDnskeyData();
+    const ds = makeDsForDnskey('child.example.test', key);
+    await withValidationDependencies({
+        getZoneApex: async () => ({
+            zoneApex: 'child.example.test',
+            parentNs: 'ns.example.test',
+            parentNameservers: ['ns.example.test'],
+            parentDelegationComplete: true,
+            parentGlue: {},
+            currentNs: 'ns.child.example.test',
+            childNameservers: ['ns1.child.example.test', 'ns2.child.example.test'],
+            childGlue: {},
+            childDelegationComplete: true
+        }),
+        getARecord: async () => '192.0.2.1',
+        getResourceRecord: async () => { throw new Error('SERVFAIL'); },
+        diagnoseDsProposals: async (zone, parent, ip) => {
+            proposalArgs = { zone, parent, ip };
+            return diagnoseDsProposals(zone, parent, ip, {
+                queryDirectlyUDP: async (name, _ip, _cache, type) => ({
+                    rcode: 'NOERROR',
+                    answers: [{ name, type, data: type === 'CDS'
+                        ? Buffer.concat([Buffer.from([ds.keyTag >> 8, ds.keyTag & 255, ds.algorithm, ds.digestType]), ds.digest])
+                        : buildDnskeyFullRdata(key) }]
+                })
+            });
+        },
+        diagnoseProposalConsistency: async (_zone, parent) => {
+            observedParent = parent;
+            return { status: 'inconsistent', servers: [], errors: [] };
+        }
+    }, async server => {
+        const response = await postValidate(server, 'child.example.test', '198.51.100.71');
+        const body = JSON.parse(response.body);
+        assert.equal(response.statusCode, 200);
+        assert.equal(observedParent, null);
+        assert.deepEqual(proposalArgs, { zone: 'child.example.test', parent: null, ip: '192.0.2.1' });
+        assert.equal(body.diagram.dsProposal.parentDsKnown, false);
+        assert.equal(body.diagram.dsProposal.cds.status, 'unverified');
+        assert.equal(body.diagram.dsProposal.cdnskey.status, 'unverified');
+        assert.ok(body.diagram.dsProposal.notes.some(note => note.includes('親側DSを確認できない')));
+        assert.equal(body.diagram.dsProposal.consistency.status, 'inconsistent');
+    });
+});
+
 test('委任応答もSOAもない場合はゾーン頂点を推測しない', async () => {
     const result = await getZoneApex('example.test', {
         initialNameserver: '192.0.2.1',
@@ -1216,9 +1705,14 @@ test('親サーバーが子ゾーンにも権威を持つ場合に親子のNSを
             }
             return {
                 rcode: 'NOERROR',
+                flags: dnsPacket.AUTHORITATIVE_ANSWER,
                 answers: [
                     { name: 'child.parent.test', type: 'NS', data: 'ns1.child.parent.test' },
                     { name: 'child.parent.test', type: 'NS', data: 'ns2.child.parent.test' }
+                ],
+                additionals: [
+                    { name: 'ns1.child.parent.test', type: 'A', data: '192.0.2.10' },
+                    { name: 'ns2.child.parent.test', type: 'AAAA', data: '2001:db8::2' }
                 ]
             };
         }
@@ -1233,6 +1727,11 @@ test('親サーバーが子ゾーンにも権威を持つ場合に親子のNSを
     assert.equal(result.parentNs, 'ns.parent.test');
     assert.deepEqual(result.parentNameservers, ['ns.parent.test']);
     assert.deepEqual(result.childNameservers, ['ns1.child.parent.test', 'ns2.child.parent.test']);
+    assert.deepEqual(result.childGlue, {
+        'ns1.child.parent.test': ['192.0.2.10'],
+        'ns2.child.parent.test': ['2001:db8::2']
+    });
+    assert.equal(result.childDelegationComplete, false);
 });
 
 test('GET / は UI を返し、セキュリティヘッダーを付ける', async () => {
@@ -1276,6 +1775,7 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
         denialRrsigRecords: []
     });
     let corruptAddressSignature = false;
+    let observedDelegation;
     const authorityComparison = recordType => ({
         recordType,
         complete: true,
@@ -1291,6 +1791,8 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
             currentNs: 'ns.child.example.test',
             parentNameservers: ['ns.example.test'],
             childNameservers: ['ns.child.example.test'],
+            childGlue: { 'ns.child.example.test': ['192.0.2.2'] },
+            childDelegationComplete: true,
             rcode: 'NOERROR',
             hasCnameOrDname: false
         }),
@@ -1309,7 +1811,11 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
             throw new Error(`Unexpected query ${recordType} for ${queryName}`);
         },
         compareAuthorityRecordSets: async (zone, nameservers, recordType) => authorityComparison(recordType),
-        diagnoseDsProposals: async () => ({ parentDs: [], cds: null, cdnskey: null, notes: [] })
+        diagnoseDsProposals: async () => ({ parentDs: [], cds: null, cdnskey: null, notes: [] }),
+        diagnoseProposalConsistency: async (zone, parent, delegation) => {
+            observedDelegation = { zone, delegation };
+            return { status: 'incomplete', servers: [], errors: ['test'] };
+        }
     };
 
     const server = app.listen(0);
@@ -1326,6 +1832,10 @@ test('署名付きの親子RRsetをAPI経由で検証し、対象署名の改ざ
         assert.equal(secureResult.success, true);
         assert.deepEqual(secureResult.diagram.checks, { dsSignature: true, dnskeySignature: true, dsKeyMatch: true });
         assert.equal(secureResult.diagram.child.aRecordValidation.signatures[0].trustChainVerified, true);
+        assert.deepEqual(observedDelegation, { zone: domain, delegation: {
+            nameservers: ['ns.child.example.test'], glue: { 'ns.child.example.test': ['192.0.2.2'] }, complete: true
+        } });
+        assert.equal(secureResult.diagram.dsProposal.consistency.status, 'incomplete');
 
         corruptAddressSignature = true;
         const secondResponse = await request(server, {
@@ -2437,11 +2947,13 @@ test('期限切れのレート制限・DNS応答キャッシュを掃除する',
     assert.equal(checkRateLimit('stale-client').remaining, 59);
 });
 
-test('DS RRsetの件数を制限する', async () => {
-    const dsRecord = { name: 'example.test', type: 'DS', data: makeDsForDnskey('example.test', makeDnskeyData()) };
-    await assert.rejects(getResourceRecord('example.test', '192.0.2.3', 'DS', {
-        queryDirectlyUDP: async () => ({ rcode: 'NOERROR', answers: Array.from({ length: 17 }, () => dsRecord), authorities: [] })
-    }), /DS RRsetが多すぎます/);
+test('DS/CDS/CDNSKEY RRsetの件数を制限する', async () => {
+    for (const [type, count] of [['DS', 17], ['CDS', 17], ['CDNSKEY', 33]]) {
+        const record = { name: 'example.test', type, data: Buffer.alloc(5) };
+        await assert.rejects(getResourceRecord('example.test', '192.0.2.3', type, {
+            queryDirectlyUDP: async () => ({ rcode: 'NOERROR', answers: Array.from({ length: count }, () => record), authorities: [] })
+        }), new RegExp(`${type} RRsetが多すぎます`));
+    }
 });
 
 test('1クライアントの同時実行数を制限し、他のクライアントは処理を続けられる', async () => {
